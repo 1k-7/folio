@@ -1,0 +1,674 @@
+"""
+Universal Any-to-Any file conversion engine for Folio.
+Supports Documents, PDFs, Spreadsheets, Structured Data, Presentations,
+Images (incl. HEIC/AVIF/SVG/TIFF/ICO/PSD), Audio, Video (incl. Animated GIF),
+and Archives (ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, 7Z, RAR extraction).
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import fitz
+from PIL import Image, ImageOps
+
+from .config import SUBPROCESS_TIMEOUT_SECONDS
+from .engines import detect_extension, find_libreoffice_bin, find_magick_bin, get_category
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
+
+
+def _run_libreoffice(src: Path, target_ext: str, work_dir: Path) -> Path:
+    lo = find_libreoffice_bin()
+    if not lo:
+        raise RuntimeError("LibreOffice is not installed on this server.")
+    out_dir = work_dir / f"lo_{abs(hash(str(src))) % 99999}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Isolated user profile prevents LibreOffice lock contention on concurrent jobs
+    profile = work_dir / f"lo_prof_{abs(hash(str(src))) % 99999}"
+    cmd = [
+        lo,
+        f"-env:UserInstallation=file://{profile}",
+        "--headless",
+        "--convert-to",
+        target_ext,
+        "--outdir",
+        str(out_dir),
+        str(src),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+    expected = out_dir / f"{src.stem}.{target_ext}"
+    if expected.exists():
+        return expected
+    # Sometimes LibreOffice emits a slightly different case or suffix
+    matches = sorted(out_dir.glob(f"*.{target_ext}"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if matches:
+        return matches[0]
+    raise RuntimeError(f"LibreOffice conversion to .{target_ext} failed: {(proc.stderr or proc.stdout)[:240]}")
+
+
+def _run_pandoc(src: Path, dst: Path, from_fmt: Optional[str] = None, to_fmt: Optional[str] = None) -> bool:
+    if not shutil.which("pandoc"):
+        return False
+    cmd = ["pandoc", str(src), "-o", str(dst)]
+    if from_fmt:
+        cmd.extend(["-f", from_fmt])
+    if to_fmt:
+        cmd.extend(["-t", to_fmt])
+    if dst.suffix.lower() in (".html", ".htm", ".epub"):
+        cmd.append("--standalone")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+    return proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+
+
+def convert_file_to_pdf(src: Path, dst: Path, work_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Convert virtually any supported document, spreadsheet, presentation, image, or text file to PDF."""
+    ext = detect_extension(src.name)
+    cat = get_category(ext)
+    own_tmp = False
+    if work_dir is None:
+        work_dir = Path(tempfile.mkdtemp(prefix="folio_topdf_"))
+        own_tmp = True
+    try:
+        if ext == "pdf":
+            shutil.copy2(src, dst)
+            return {"engine": "passthrough"}
+
+        if cat == "image":
+            from .pdf_ops import images_to_pdf
+            images_to_pdf([src], dst, page_size="fit", margin_mm=0)
+            return {"engine": "pillow+pymupdf"}
+
+        if ext in ("md", "markdown"):
+            from .pdf_ops import markup_to_pdf
+            txt = src.read_text(encoding="utf-8", errors="replace")
+            return markup_to_pdf(txt, dst, work_dir, source_type="markdown")
+
+        if ext in ("html", "htm"):
+            from .pdf_ops import markup_to_pdf
+            txt = src.read_text(encoding="utf-8", errors="replace")
+            return markup_to_pdf(txt, dst, work_dir, source_type="html")
+
+        if ext in ("csv", "tsv", "json", "jsonl", "yaml", "yml"):
+            df = _load_dataframe(src, ext)
+            html = _dataframe_to_styled_html(df, title=src.stem)
+            from .pdf_ops import markup_to_pdf
+            return markup_to_pdf(html, dst, work_dir, source_type="html")
+
+        if ext in ("txt", "log", "py", "js", "css", "sh", "ini", "toml", "cfg", "env", "srt", "vtt", "sql", "xml"):
+            raw = src.read_text(encoding="utf-8", errors="replace")
+            escaped = (
+                raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            )
+            html = f"""<!doctype html><html><head><meta charset='utf-8'><style>
+            body {{ font-family: 'DejaVu Sans Mono', monospace; font-size: 9.5pt; line-height: 1.45; margin: 28px; color: #16161a; white-space: pre-wrap; word-break: break-word; }}
+            </style></head><body>{escaped}</body></html>"""
+            from .pdf_ops import markup_to_pdf
+            return markup_to_pdf(html, dst, work_dir, source_type="html")
+
+        # Try LibreOffice for Office / OpenDocument / RTF / Presentations / Spreadsheets
+        if find_libreoffice_bin() and ext in (
+            "docx", "doc", "odt", "rtf", "xlsx", "xls", "ods",
+            "pptx", "ppt", "odp", "wps", "sxw",
+        ):
+            pdf_out = _run_libreoffice(src, "pdf", work_dir)
+            shutil.copy2(pdf_out, dst)
+            return {"engine": "libreoffice"}
+
+        # EPUB / RST / LaTeX / Org / FB2 -> HTML via pandoc -> PDF
+        if shutil.which("pandoc"):
+            html_mid = work_dir / f"{src.stem}.html"
+            if _run_pandoc(src, html_mid):
+                from .pdf_ops import markup_to_pdf
+                txt = html_mid.read_text(encoding="utf-8", errors="replace")
+                return markup_to_pdf(txt, dst, work_dir, source_type="html")
+
+        # Last resort: PyMuPDF can natively open EPUB, XPS, CBZ, FB2, MOBI, SVG!
+        doc = fitz.open(str(src))
+        pdf_bytes = doc.convert_to_pdf()
+        doc.close()
+        dst.write_bytes(pdf_bytes)
+        return {"engine": "pymupdf-native"}
+    finally:
+        if own_tmp:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _load_dataframe(src: Path, ext: str):
+    import pandas as pd
+
+    if ext == "csv":
+        return pd.read_csv(src)
+    if ext == "tsv":
+        return pd.read_csv(src, sep="\t")
+    if ext == "xlsx":
+        return pd.read_excel(src)
+    if ext == "xls":
+        return pd.read_excel(src, engine="xlrd")
+    if ext == "ods":
+        return pd.read_excel(src, engine="odf")
+    if ext == "json":
+        raw = json.loads(src.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(raw, list):
+            return pd.json_normalize(raw)
+        if isinstance(raw, dict):
+            # Look for first list value or wrap single object
+            for v in raw.values():
+                if isinstance(v, list) and v and isinstance(v[0], dict):
+                    return pd.json_normalize(v)
+            return pd.json_normalize([raw])
+    if ext == "jsonl":
+        rows = [json.loads(ln) for ln in src.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        return pd.json_normalize(rows)
+    if ext in ("yaml", "yml"):
+        import yaml
+        raw = yaml.safe_load(src.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(raw, list):
+            return pd.json_normalize(raw)
+        return pd.json_normalize([raw or {}])
+    if ext == "xml":
+        return pd.read_xml(src)
+    raise ValueError(f"Cannot parse .{ext} as structured tabular data.")
+
+
+def _dataframe_to_styled_html(df, title: str = "Data") -> str:
+    table_html = df.head(500).to_html(index=False, border=0, classes="folio-table")
+    return f"""<!doctype html><html><head><meta charset='utf-8'><style>
+    body {{ font-family: 'Liberation Sans', sans-serif; font-size: 9pt; color: #16161a; margin: 20px; }}
+    h1 {{ font-size: 14pt; margin: 0 0 12px 0; }}
+    table.folio-table {{ border-collapse: collapse; width: 100%; }}
+    table.folio-table th, table.folio-table td {{ border: 1px solid #d5d3cc; padding: 5px 7px; text-align: left; }}
+    table.folio-table th {{ background: #f2f1ec; font-weight: 700; }}
+    table.folio-table tr:nth-child(even) td {{ background: #faf9f6; }}
+    </style></head><body><h1>{title}</h1>{table_html}</body></html>"""
+
+
+def _df_to_sql(df, table_name: str) -> str:
+    safe_tbl = "".join(c if c.isalnum() or c == "_" else "_" for c in table_name) or "records"
+    cols = []
+    for c in df.columns:
+        safe_c = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(c)) or "col"
+        cols.append(safe_c)
+    lines = [f"CREATE TABLE IF NOT EXISTS {safe_tbl} ("]
+    lines.append(",\n".join(f"  {c} TEXT" for c in cols))
+    lines.append(");\n")
+    for _, row in df.iterrows():
+        vals = []
+        for v in row:
+            if v is None or (isinstance(v, float) and v != v):
+                vals.append("NULL")
+            else:
+                s = str(v).replace("'", "''")
+                vals.append(f"'{s}'")
+        lines.append(f"INSERT INTO {safe_tbl} ({', '.join(cols)}) VALUES ({', '.join(vals)});")
+    return "\n".join(lines) + "\n"
+
+
+def _df_to_markdown(df) -> str:
+    cols = [str(c) for c in df.columns]
+    lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
+    for _, row in df.iterrows():
+        vals = [str("" if (v is None or (isinstance(v, float) and v != v)) else v).replace("|", "\\|").replace("\n", " ") for v in row]
+        lines.append("| " + " | ".join(vals) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def _convert_image(
+    src: Path,
+    dst: Path,
+    target_ext: str,
+    quality: int = 88,
+    max_width: Optional[int] = None,
+    max_height: Optional[int] = None,
+    strip_exif: bool = True,
+) -> Dict[str, Any]:
+    src_ext = detect_extension(src.name)
+    t_ext = target_ext.lower().lstrip(".")
+    if t_ext == "jpeg":
+        t_ext = "jpg"
+
+    # SVG -> raster / PDF
+    if src_ext == "svg":
+        import cairosvg
+        if t_ext == "pdf":
+            cairosvg.svg2pdf(url=str(src), write_to=str(dst))
+            return {"engine": "cairosvg"}
+        png_bytes = cairosvg.svg2png(url=str(src), output_width=max_width or 1600)
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            return _save_pil_image(im, dst, t_ext, quality, max_width, max_height, strip_exif)
+
+    # Try Pillow first (handles PNG, JPG, WEBP, AVIF, HEIC, GIF, TIFF, BMP, ICO, TGA, PPM, JP2)
+    try:
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im)
+            return _save_pil_image(im, dst, t_ext, quality, max_width, max_height, strip_exif)
+    except Exception:
+        # Fallback to ImageMagick for PSD, XCF, EPS, exotic formats
+        mag = find_magick_bin()
+        if not mag:
+            raise
+        cmd = [mag, str(src)]
+        if strip_exif:
+            cmd.append("-strip")
+        if max_width or max_height:
+            w_s = str(max_width or "")
+            h_s = str(max_height or "")
+            cmd.extend(["-resize", f"{w_s}x{h_s}>"])
+        if t_ext in ("jpg", "webp", "avif"):
+            cmd.extend(["-quality", str(quality)])
+        cmd.append(str(dst))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+        if proc.returncode != 0 or not dst.exists():
+            raise RuntimeError(f"Image conversion failed: {(proc.stderr or proc.stdout)[:240]}")
+        return {"engine": "imagemagick"}
+
+
+def _save_pil_image(
+    im: Image.Image,
+    dst: Path,
+    t_ext: str,
+    quality: int,
+    max_width: Optional[int],
+    max_height: Optional[int],
+    strip_exif: bool,
+) -> Dict[str, Any]:
+    if max_width or max_height:
+        mw = int(max_width) if max_width else im.width
+        mh = int(max_height) if max_height else im.height
+        im.thumbnail((mw, mh), Image.Resampling.LANCZOS)
+
+    if t_ext in ("jpg", "bmp", "eps"):
+        if im.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            rgba = im.convert("RGBA")
+            bg.paste(rgba, mask=rgba.split()[3])
+            im = bg
+        else:
+            im = im.convert("RGB")
+    elif t_ext == "ico":
+        im = im.convert("RGBA")
+        sizes = [(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+        im.save(dst, format="ICO", sizes=[s for s in sizes if s[0] <= max(im.width, 256)])
+        return {"engine": "pillow", "width": im.width, "height": im.height}
+    elif t_ext == "pdf":
+        rgb = im.convert("RGB")
+        rgb.save(dst, format="PDF", resolution=150.0)
+        return {"engine": "pillow", "width": im.width, "height": im.height}
+
+    fmt_map = {
+        "jpg": "JPEG", "png": "PNG", "webp": "WEBP", "avif": "AVIF",
+        "heic": "HEIF", "heif": "HEIF", "gif": "GIF", "tiff": "TIFF",
+        "tif": "TIFF", "bmp": "BMP", "tga": "TGA", "ppm": "PPM", "jp2": "JPEG2000",
+    }
+    pil_fmt = fmt_map.get(t_ext, t_ext.upper())
+    kwargs: Dict[str, Any] = {}
+    if pil_fmt in ("JPEG", "WEBP", "AVIF", "HEIF"):
+        kwargs["quality"] = max(1, min(100, int(quality)))
+    if pil_fmt == "JPEG":
+        kwargs["optimize"] = True
+    if not strip_exif and "exif" in im.info:
+        kwargs["exif"] = im.info["exif"]
+    im.save(dst, format=pil_fmt, **kwargs)
+    return {"engine": "pillow", "width": im.width, "height": im.height}
+
+
+def _convert_media(
+    src: Path,
+    dst: Path,
+    target_ext: str,
+    options: Dict[str, Any],
+) -> Dict[str, Any]:
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg is not installed on this server.")
+    t_ext = target_ext.lower().lstrip(".")
+    cmd = ["ffmpeg", "-y", "-i", str(src)]
+
+    # Optional trim
+    if options.get("start_time"):
+        cmd.extend(["-ss", str(options["start_time"])])
+    if options.get("end_time"):
+        cmd.extend(["-to", str(options["end_time"])])
+
+    if t_ext == "gif":
+        fps = int(options.get("fps", 12))
+        width = int(options.get("max_width") or 480)
+        vf = f"fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+        cmd.extend(["-vf", vf, "-loop", "0", str(dst)])
+    elif t_ext in ("mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "aiff", "ac3"):
+        cmd.append("-vn")  # strip video if extracting audio
+        br = str(options.get("audio_bitrate", "192k"))
+        sr = options.get("sample_rate")
+        if sr:
+            cmd.extend(["-ar", str(sr)])
+        if t_ext == "mp3":
+            cmd.extend(["-codec:a", "libmp3lame", "-b:a", br])
+        elif t_ext in ("m4a", "aac"):
+            cmd.extend(["-codec:a", "aac", "-b:a", br])
+        elif t_ext == "ogg":
+            cmd.extend(["-codec:a", "libvorbis", "-b:a", br])
+        elif t_ext == "opus":
+            cmd.extend(["-codec:a", "libopus", "-b:a", br])
+        elif t_ext == "flac":
+            cmd.extend(["-codec:a", "flac"])
+        cmd.append(str(dst))
+    else:
+        # Video transcode
+        crf = str(options.get("crf", 24))
+        scale_w = options.get("max_width")
+        if scale_w:
+            cmd.extend(["-vf", f"scale={int(scale_w)}:-2"])
+        if t_ext == "mp4":
+            cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", crf, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
+        elif t_ext == "webm":
+            cmd.extend(["-c:v", "libvpx-vp9", "-crf", str(min(40, int(crf) + 6)), "-b:v", "0", "-c:a", "libopus"])
+        cmd.append(str(dst))
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+    if proc.returncode != 0 or not dst.exists():
+        raise RuntimeError(f"FFmpeg conversion failed: {(proc.stderr or '')[-260:]}")
+    return {"engine": "ffmpeg"}
+
+
+def _extract_archive_to_dir(src: Path, extract_dir: Path) -> int:
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    ext = detect_extension(src.name)
+    if ext == "zip" and zipfile.is_zipfile(src):
+        with zipfile.ZipFile(src, "r") as zf:
+            # Safe extraction (prevent zip slip)
+            for member in zf.infolist():
+                target = (extract_dir / member.filename).resolve()
+                if not str(target).startswith(str(extract_dir.resolve())):
+                    continue
+                zf.extract(member, extract_dir)
+    elif ext in ("tar", "gz", "tgz", "tar.gz", "bz2", "tbz2", "tar.bz2", "xz", "txz", "tar.xz"):
+        with tarfile.open(src, "r:*") as tf:
+            for member in tf.getmembers():
+                target = (extract_dir / member.name).resolve()
+                if not str(target).startswith(str(extract_dir.resolve())):
+                    continue
+                tf.extract(member, extract_dir)
+    elif ext == "7z":
+        try:
+            import py7zr
+            with py7zr.SevenZipFile(src, mode="r") as sz:
+                sz.extractall(path=extract_dir)
+        except Exception:
+            if shutil.which("7z"):
+                subprocess.run(["7z", "x", str(src), f"-o{extract_dir}", "-y"], check=True, capture_output=True)
+            else:
+                raise
+    elif shutil.which("7z"):
+        subprocess.run(["7z", "x", str(src), f"-o{extract_dir}", "-y"], check=True, capture_output=True)
+    else:
+        raise ValueError(f"Unsupported archive format: .{ext}")
+    return sum(1 for p in extract_dir.rglob("*") if p.is_file())
+
+
+def pack_directory_to_archive(src_dir: Path, dst: Path, target_ext: str) -> Dict[str, Any]:
+    t = target_ext.lower().lstrip(".")
+    files = [p for p in src_dir.rglob("*") if p.is_file()]
+    if t in ("zip", "extract"):
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in files:
+                zf.write(f, arcname=f.relative_to(src_dir))
+    elif t in ("tar", "tar.gz", "tgz", "tar.bz2", "tar.xz"):
+        mode_map = {"tar": "w", "tar.gz": "w:gz", "tgz": "w:gz", "tar.bz2": "w:bz2", "tar.xz": "w:xz"}
+        with tarfile.open(dst, mode_map[t]) as tf:
+            for f in files:
+                tf.add(f, arcname=str(f.relative_to(src_dir)))
+    elif t == "7z":
+        try:
+            import py7zr
+            with py7zr.SevenZipFile(dst, "w") as sz:
+                for f in files:
+                    sz.write(f, arcname=str(f.relative_to(src_dir)))
+        except Exception:
+            if shutil.which("7z"):
+                subprocess.run(["7z", "a", str(dst), "."], cwd=str(src_dir), check=True, capture_output=True)
+            else:
+                raise
+    else:
+        raise ValueError(f"Unsupported target archive format: .{t}")
+    return {"files_packed": len(files), "format": t}
+
+
+def convert_universal(
+    src: Path,
+    target_ext: str,
+    work_dir: Path,
+    options: Optional[Dict[str, Any]] = None,
+) -> tuple[Path, str, Dict[str, Any]]:
+    """
+    Universal converter entry point.
+    Returns (output_path, suggested_download_name, details_dict).
+    """
+    opts = options or {}
+    src_ext = detect_extension(src.name)
+    src_cat = get_category(src_ext)
+    t_ext = target_ext.lower().lstrip(".")
+    stem = src.stem
+    if src.name.lower().endswith((".tar.gz", ".tar.bz2", ".tar.xz")):
+        for suf in (".tar.gz", ".tar.bz2", ".tar.xz"):
+            if src.name.lower().endswith(suf):
+                stem = src.name[: -len(suf)]
+                break
+
+    # 1. Packing ANY file into an archive
+    if t_ext in ("zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "7z") and src_cat != "archive":
+        stage = work_dir / "pack"
+        stage.mkdir(exist_ok=True)
+        shutil.copy2(src, stage / src.name)
+        dst = work_dir / f"{stem}.{t_ext}"
+        info = pack_directory_to_archive(stage, dst, t_ext)
+        return dst, f"{stem}.{t_ext}", info
+
+    # 2. Archive <-> Archive or Extract
+    if src_cat == "archive":
+        extract_dir = work_dir / "extracted"
+        n_files = _extract_archive_to_dir(src, extract_dir)
+        out_ext = "zip" if t_ext == "extract" else t_ext
+        dst = work_dir / f"{stem}{'_extracted' if t_ext == 'extract' else ''}.{out_ext}"
+        info = pack_directory_to_archive(extract_dir, dst, out_ext)
+        info["extracted_files"] = n_files
+        return dst, dst.name, info
+
+    # 3. Target is PDF (works for almost EVERYTHING!)
+    if t_ext == "pdf":
+        dst = work_dir / f"{stem}.pdf"
+        info = convert_file_to_pdf(src, dst, work_dir)
+        return dst, f"{stem}.pdf", info
+
+    # 4. Source is PDF -> other formats
+    if src_cat == "pdf":
+        if t_ext == "docx":
+            dst = work_dir / f"{stem}.docx"
+            try:
+                from pdf2docx import Converter
+                cv = Converter(str(src))
+                cv.convert(str(dst))
+                cv.close()
+                if dst.exists() and dst.stat().st_size > 0:
+                    return dst, f"{stem}.docx", {"engine": "pdf2docx"}
+            except Exception:
+                pass
+            # Fallback via extracted markdown -> docx with pandoc
+            from .pdf_ops import pdf_to_markdown
+            md_p = work_dir / f"{stem}.md"
+            md_p.write_text(pdf_to_markdown(src), encoding="utf-8")
+            if _run_pandoc(md_p, dst):
+                return dst, f"{stem}.docx", {"engine": "pandoc"}
+            raise RuntimeError("Could not convert PDF to DOCX.")
+
+        if t_ext in ("png", "jpg", "jpeg", "webp", "tiff", "svg"):
+            from .pdf_ops import pdf_to_images_zip
+            dpi = int(opts.get("dpi", 180))
+            quality = int(opts.get("quality", 90))
+            is_single_hint = False
+            with fitz.open(str(src)) as d:
+                is_single_hint = d.page_count == 1 and t_ext != "svg"
+            out_ext = "tiff" if t_ext == "tiff" else (t_ext if is_single_hint else "zip")
+            dst = work_dir / f"{stem}_pages.{out_ext}"
+            info = pdf_to_images_zip(src, dst, fmt=t_ext, dpi=dpi, quality=quality)
+            return dst, dst.name, info
+
+        if t_ext in ("txt", "md", "html", "epub", "odt", "rtf"):
+            from .pdf_ops import pdf_to_markdown
+            if t_ext == "txt":
+                with fitz.open(str(src)) as d:
+                    txt = "\n\n".join(pg.get_text("text") or "" for pg in d)
+                dst = work_dir / f"{stem}.txt"
+                dst.write_text(txt, encoding="utf-8")
+                return dst, dst.name, {"engine": "pymupdf", "chars": len(txt)}
+            md_text = pdf_to_markdown(src)
+            if t_ext == "md":
+                dst = work_dir / f"{stem}.md"
+                dst.write_text(md_text, encoding="utf-8")
+                return dst, dst.name, {"engine": "pymupdf"}
+            md_p = work_dir / f"{stem}.md"
+            md_p.write_text(md_text, encoding="utf-8")
+            dst = work_dir / f"{stem}.{t_ext}"
+            if _run_pandoc(md_p, dst):
+                return dst, dst.name, {"engine": "pymupdf+pandoc"}
+            if t_ext in ("odt", "rtf") and find_libreoffice_bin():
+                out = _run_libreoffice(md_p, t_ext, work_dir)
+                return out, f"{stem}.{t_ext}", {"engine": "libreoffice"}
+            if t_ext == "html":
+                import markdown as md_lib
+                html = f"<!doctype html><html><head><meta charset='utf-8'></head><body>{md_lib.markdown(md_text, extensions=['tables','fenced_code'])}</body></html>"
+                dst.write_text(html, encoding="utf-8")
+                return dst, dst.name, {"engine": "markdown"}
+            raise RuntimeError(f"Conversion from PDF to .{t_ext} failed.")
+
+        if t_ext in ("xlsx", "csv", "json"):
+            from .pdf_ops import extract_tables
+            dst = work_dir / f"{stem}_tables.{t_ext}"
+            try:
+                info = extract_tables(src, dst, fmt=t_ext)
+                return dst, dst.name, info
+            except ValueError:
+                if t_ext == "json":
+                    with fitz.open(str(src)) as d:
+                        payload = [{"page": i + 1, "text": pg.get_text("text")} for i, pg in enumerate(d)]
+                    dst = work_dir / f"{stem}.json"
+                    dst.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                    return dst, dst.name, {"engine": "pymupdf-text"}
+                raise
+
+    # 5. Image -> Image or OCR
+    if src_cat == "image":
+        if t_ext in ("txt", "docx"):
+            from .pdf_ops import ocr_pdf
+            txt_dst = work_dir / f"{stem}.txt"
+            info = ocr_pdf(src, txt_dst, work_dir, lang=opts.get("lang", "eng"), output_mode="txt")
+            if t_ext == "txt":
+                return txt_dst, txt_dst.name, info
+            dst = work_dir / f"{stem}.docx"
+            if _run_pandoc(txt_dst, dst):
+                return dst, dst.name, {"engine": "tesseract+pandoc"}
+            from docx import Document
+            doc = Document()
+            doc.add_paragraph(txt_dst.read_text(encoding="utf-8"))
+            doc.save(str(dst))
+            return dst, dst.name, {"engine": "tesseract+python-docx"}
+        dst = work_dir / f"{stem}.{t_ext}"
+        info = _convert_image(
+            src, dst, t_ext,
+            quality=int(opts.get("quality", 88)),
+            max_width=opts.get("max_width") or None,
+            max_height=opts.get("max_height") or None,
+            strip_exif=bool(opts.get("strip_exif", True)),
+        )
+        return dst, dst.name, info
+
+    # 6. Audio & Video (FFmpeg)
+    if src_cat in ("audio", "video"):
+        dst = work_dir / f"{stem}.{t_ext}"
+        info = _convert_media(src, dst, t_ext, opts)
+        return dst, dst.name, info
+
+    # 7. Spreadsheets & Structured Data <-> Spreadsheets / Data / Docs
+    if src_cat in ("spreadsheet", "data"):
+        if t_ext in ("csv", "tsv", "json", "jsonl", "yaml", "yml", "xml", "xlsx", "ods", "html", "md", "sql", "txt"):
+            df = _load_dataframe(src, src_ext)
+            dst = work_dir / f"{stem}.{t_ext}"
+            if t_ext == "csv":
+                df.to_csv(dst, index=False)
+            elif t_ext == "tsv":
+                df.to_csv(dst, sep="\t", index=False)
+            elif t_ext == "json":
+                df.to_json(dst, orient="records", indent=2)
+            elif t_ext == "jsonl":
+                df.to_json(dst, orient="records", lines=True)
+            elif t_ext in ("yaml", "yml"):
+                import yaml
+                dst.write_text(yaml.safe_dump(df.to_dict(orient="records"), sort_keys=False, allow_unicode=True), encoding="utf-8")
+            elif t_ext == "xml":
+                df.to_xml(dst, index=False)
+            elif t_ext == "xlsx":
+                df.to_excel(dst, index=False)
+            elif t_ext == "ods":
+                df.to_excel(dst, index=False, engine="odf")
+            elif t_ext == "html":
+                dst.write_text(_dataframe_to_styled_html(df, stem), encoding="utf-8")
+            elif t_ext == "md":
+                dst.write_text(_df_to_markdown(df), encoding="utf-8")
+            elif t_ext == "sql":
+                dst.write_text(_df_to_sql(df, stem), encoding="utf-8")
+            elif t_ext == "txt":
+                dst.write_text(df.to_string(index=False), encoding="utf-8")
+            return dst, dst.name, {"engine": "pandas", "rows": len(df), "columns": len(df.columns)}
+        if find_libreoffice_bin():
+            out = _run_libreoffice(src, t_ext, work_dir)
+            return out, f"{stem}.{t_ext}", {"engine": "libreoffice"}
+
+    # 8. Presentations -> Images / PPTX / ODP / TXT
+    if src_cat == "presentation":
+        if t_ext in ("png", "jpg", "jpeg"):
+            tmp_pdf = work_dir / f"{stem}_slides.pdf"
+            convert_file_to_pdf(src, tmp_pdf, work_dir)
+            from .pdf_ops import pdf_to_images_zip
+            dst = work_dir / f"{stem}_slides.zip"
+            info = pdf_to_images_zip(tmp_pdf, dst, fmt=t_ext, dpi=int(opts.get("dpi", 150)))
+            return dst, dst.name, info
+        if t_ext == "txt":
+            tmp_pdf = work_dir / f"{stem}_slides.pdf"
+            convert_file_to_pdf(src, tmp_pdf, work_dir)
+            with fitz.open(str(tmp_pdf)) as d:
+                txt = "\n\n".join(f"--- Slide {i+1} ---\n{pg.get_text('text')}" for i, pg in enumerate(d))
+            dst = work_dir / f"{stem}.txt"
+            dst.write_text(txt, encoding="utf-8")
+            return dst, dst.name, {"engine": "libreoffice+pymupdf"}
+        out = _run_libreoffice(src, t_ext, work_dir)
+        return out, f"{stem}.{t_ext}", {"engine": "libreoffice"}
+
+    # 9. Documents & Markup <-> Documents / Images
+    if src_cat in ("document", "text"):
+        if t_ext in ("png", "jpg", "jpeg"):
+            tmp_pdf = work_dir / f"{stem}.pdf"
+            convert_file_to_pdf(src, tmp_pdf, work_dir)
+            from .pdf_ops import pdf_to_images_zip
+            dst = work_dir / f"{stem}_pages.zip"
+            info = pdf_to_images_zip(tmp_pdf, dst, fmt=t_ext, dpi=int(opts.get("dpi", 160)))
+            return dst, dst.name, info
+        dst = work_dir / f"{stem}.{t_ext}"
+        if shutil.which("pandoc") and src_ext in ("md", "markdown", "html", "htm", "rst", "tex", "latex", "org", "epub", "docx", "odt", "rtf", "txt", "fb2"):
+            if _run_pandoc(src, dst):
+                return dst, dst.name, {"engine": "pandoc"}
+        if find_libreoffice_bin():
+            out = _run_libreoffice(src, t_ext, work_dir)
+            return out, f"{stem}.{t_ext}", {"engine": "libreoffice"}
+
+    raise ValueError(f"Conversion from .{src_ext} to .{t_ext} is not currently supported.")

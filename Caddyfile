@@ -1,0 +1,10 @@
+# Replace pdf.yourdomain.com with your actual subdomain
+pdf.yourdomain.com {
+    encode gzip zstd
+
+    request_body {
+        max_size 500MB
+    }
+
+    reverse_proxy folio:8000
+}
