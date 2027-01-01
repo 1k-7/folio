@@ -12,9 +12,24 @@ A clean, fast, ad-free self-hosted alternative to iLovePDF, Smallpdf, and Adobe 
 - **Reusable Workflow Pipelines:** Chain operations into 1-click recipes (e.g., *Convert → OCR → Redact PII → Sanitize → Watermark → Compress → Protect*).
 - **Zero fluff:** Keyboard command palette (`⌘K`), drag-drop anywhere, output chaining (*Edit next*), light & dark themes, auto-TTL cleanup, optional HTTP Basic Auth.
 
-## Quick VPS Deployment (Docker + Caddy)
+## Quick VPS Deployment (Cloudflare Tunnel — recommended, zero open ports)
 
-1. Copy the folder to your VPS and create `.env`:
+Run `bash deploy.sh` and pick **Option 2** (paste your Cloudflare Zero Trust tunnel token, with Public Hostname `pdf.yourdomain.com` → `http://folio:8000`).
+
+Or, if you already run `cloudflared` on your VPS host, pick **Option 3** and add this ingress rule to `~/.cloudflared/config.yml`:
+
+```yaml
+ingress:
+  - hostname: pdf.yourdomain.com
+    service: http://127.0.0.1:8000
+  - service: http_status:404
+```
+
+*(Note: Cloudflare Free/Pro plans cap single HTTP request uploads at **100 MB**.)*
+
+## Alternative Deployment (Docker + Caddy)
+
+1. Copy the folder to your VPS and run `bash deploy.sh` (pick **Option 1**), or manually:
    ```bash
    cp .env.example .env
    ```

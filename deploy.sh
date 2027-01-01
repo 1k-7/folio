@@ -67,10 +67,26 @@ TTL_SECONDS=$(( TTL_HOURS * 3600 ))
 
 echo ""
 echo "  HTTPS / Reverse Proxy setup:"
-echo "    1) Bundle Caddy inside Docker (auto Let's Encrypt HTTPS — recommended if ports 80/443 are free)"
-echo "    2) App only on 127.0.0.1:8000 (use my existing Caddy / Nginx / Traefik / Cloudflare Tunnel)"
-read -rp "  Choose [1/2] (default 1): " PROXY_MODE
-PROXY_MODE="${PROXY_MODE:-1}"
+echo "    1) Bundle Caddy inside Docker (auto Let's Encrypt HTTPS — ports 80/443)"
+echo "    2) Cloudflare Tunnel / cloudflared (no open ports, Zero Trust token)"
+echo "    3) App only on 127.0.0.1:8000 (existing Caddy / Nginx / Traefik / host cloudflared)"
+read -rp "  Choose [1/2/3] (default 2): " PROXY_MODE
+PROXY_MODE="${PROXY_MODE:-2}"
+
+CF_TOKEN=""
+if [[ "$PROXY_MODE" == "2" ]]; then
+  echo ""
+  if [[ "$MAX_MB" -gt 100 ]]; then
+    warn "Note: Cloudflare free/pro plans cap single HTTP uploads at 100 MB through cloudflared."
+  fi
+  echo "  Create a tunnel in Cloudflare Zero Trust -> Networks -> Tunnels -> Docker,"
+  echo "  add a Public Hostname '${DOMAIN}' -> http://folio:8000, and paste the token."
+  read -rsp "  Cloudflare Tunnel token: " CF_TOKEN
+  echo ""
+  if [[ -z "$CF_TOKEN" ]]; then
+    fail "Cloudflare Tunnel token cannot be empty for Option 2."
+  fi
+fi
 
 echo ""
 read -rp "  Enable HTTP Basic Auth password lock? [y/N]: " USE_AUTH
@@ -98,6 +114,9 @@ FOLIO_TIMEOUT_SECONDS=180
 FOLIO_BASIC_USER=${BASIC_USER}
 FOLIO_BASIC_PASS=${BASIC_PASS}
 EOF
+if [[ -n "$CF_TOKEN" ]]; then
+  echo "TUNNEL_TOKEN=${CF_TOKEN}" >> "$SCRIPT_DIR/.env"
+fi
 chmod 600 "$SCRIPT_DIR/.env"
 ok "Saved .env (chmod 600)"
 
@@ -137,6 +156,20 @@ volumes:
   caddy_config:
 EOF
   ok "Configured bundled Caddy for https://${DOMAIN}"
+elif [[ "$PROXY_MODE" == "2" ]]; then
+  cat > "$SCRIPT_DIR/docker-compose.override.yml" <<'EOF'
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: folio-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    depends_on:
+      - folio
+EOF
+  ok "Configured bundled cloudflared tunnel (service URL: http://folio:8000)"
 else
   rm -f "$SCRIPT_DIR/docker-compose.override.yml"
   ok "App-only mode: Folio will bind to 127.0.0.1:8000"
@@ -178,6 +211,9 @@ echo -e "${BOLD}${GREEN}Deployment complete!${RESET}"
 if [[ "$PROXY_MODE" == "1" ]]; then
   echo "  • URL:       https://${DOMAIN}"
   echo "  • DNS:       Point an A record for '${DOMAIN}' to this VPS public IP"
+elif [[ "$PROXY_MODE" == "2" ]]; then
+  echo "  • URL:       https://${DOMAIN} (via Cloudflare Tunnel — no open ports needed!)"
+  echo "  • Tunnel:    Ensure Public Hostname '${DOMAIN}' points to HTTP -> folio:8000"
 else
   echo "  • Local:     http://127.0.0.1:8000"
   echo "  • Proxy:     Forward '${DOMAIN}' -> http://127.0.0.1:8000 (max body ${MAX_MB}MB)"
