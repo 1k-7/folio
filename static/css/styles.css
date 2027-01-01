@@ -601,8 +601,12 @@ kbd { font-family: var(--mono); font-size: 10px; padding: 2px 5px; border: 1px s
 @media (max-width: 560px) {
   .hide-xs { display: none; }
   .fmt-grid, .flat-grid { grid-template-columns: 1fr; }
-  .header-inner { padding: 0 14px; }
-  .nav-link { padding: 6px 8px; font-size: 13px; }
-  .container { padding: 24px 14px 40px; }
-  .hero-band { padding: 30px 16px 34px; }
+  .header-inner { padding: 0 12px; gap: 6px; }
+  .logo { font-size: 16px; gap: 6px; padding-right: 4px; }
+  .nav { gap: 0; margin-left: 0; }
+  .nav-link { padding: 5px 7px; font-size: 12.5px; white-space: nowrap; }
+  .hdr-btn { height: 32px; padding: 0 8px; }
+  .container { padding: 22px 14px 40px; }
+  .hero-band { padding: 28px 16px 32px; }
+  .q-row { padding: 14px; gap: 10px; }
 }

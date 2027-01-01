@@ -105,16 +105,42 @@ def convert_file_to_pdf(src: Path, dst: Path, work_dir: Optional[Path] = None) -
         if ext in ("csv", "tsv", "json", "jsonl", "yaml", "yml"):
             df = _load_dataframe(src, ext)
             html = _dataframe_to_styled_html(df, title=src.stem)
+            # Use fast PyMuPDF Story for tabular data PDFs to avoid LibreOffice hangs on large files
+            try:
+                pw, ph = 595.28, 841.89
+                if len(df.columns) >= 5:
+                    pw, ph = 841.89, 595.28  # landscape for wide tables
+                mediabox = fitz.Rect(0, 0, pw, ph)
+                where = mediabox + (24, 24, -24, -24)
+                story = fitz.Story(html=html)
+                writer = fitz.DocumentWriter(str(dst))
+                more = True
+                pages = 0
+                while more and pages < 200:
+                    dev = writer.begin_page(mediabox)
+                    more, _ = story.place(where)
+                    story.draw(dev)
+                    writer.end_page()
+                    pages += 1
+                writer.close()
+                if dst.exists() and dst.stat().st_size > 0:
+                    return {"engine": "pymupdf-story", "pages": pages, "rows": len(df)}
+            except Exception:
+                pass
             from .pdf_ops import markup_to_pdf
             return markup_to_pdf(html, dst, work_dir, source_type="html")
 
         if ext in ("txt", "log", "py", "js", "css", "sh", "ini", "toml", "cfg", "env", "srt", "vtt", "sql", "xml"):
-            raw = src.read_text(encoding="utf-8", errors="replace")
+            raw = src.read_text(encoding="utf-8-sig", errors="replace")
+            truncated_note = ""
+            if len(raw) > 200_000:
+                raw = raw[:200_000]
+                truncated_note = f"\n\n[... Preview truncated at 200,000 characters from {src.stat().st_size:,} bytes ...]"
             escaped = (
-                raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                (raw + truncated_note).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             )
             html = f"""<!doctype html><html><head><meta charset='utf-8'><style>
-            body {{ font-family: 'DejaVu Sans Mono', monospace; font-size: 9.5pt; line-height: 1.45; margin: 28px; color: #16161a; white-space: pre-wrap; word-break: break-word; }}
+            body {{ font-family: 'DejaVu Sans Mono', monospace; font-size: 9pt; line-height: 1.4; margin: 24px; color: #16161a; white-space: pre-wrap; word-break: break-word; }}
             </style></head><body>{escaped}</body></html>"""
             from .pdf_ops import markup_to_pdf
             return markup_to_pdf(html, dst, work_dir, source_type="html")
@@ -147,13 +173,110 @@ def convert_file_to_pdf(src: Path, dst: Path, work_dir: Optional[Path] = None) -
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def _cell_to_text(val: Any, max_len: int = 240) -> str:
+    if val is None or (isinstance(val, float) and val != val):
+        return ""
+    if isinstance(val, (dict, list)):
+        s = json.dumps(val, ensure_ascii=False)
+    else:
+        s = str(val)
+    if max_len and len(s) > max_len:
+        return s[:max_len] + "…"
+    return s
+
+
+def _normalize_any_to_df(raw: Any):
+    """Convert any parsed JSON/YAML structure safely into a pandas DataFrame."""
+    import pandas as pd
+
+    if raw is None:
+        return pd.DataFrame([{"value": None}])
+
+    if isinstance(raw, list):
+        if not raw:
+            return pd.DataFrame(columns=["value"])
+        if all(isinstance(x, dict) for x in raw):
+            try:
+                return pd.json_normalize(raw, max_level=2)
+            except Exception:
+                return pd.DataFrame([{k: _cell_to_text(v, 0) for k, v in row.items()} for row in raw])
+        if all(not isinstance(x, (dict, list)) for x in raw):
+            return pd.DataFrame({"value": raw})
+        # Mixed list (strings, numbers, lists, dicts)
+        normalized = []
+        for item in raw:
+            if isinstance(item, dict):
+                normalized.append(item)
+            else:
+                normalized.append({"value": _cell_to_text(item, 0)})
+        try:
+            return pd.json_normalize(normalized, max_level=2)
+        except Exception:
+            return pd.DataFrame({"value": [_cell_to_text(x, 0) for x in raw]})
+
+    if isinstance(raw, dict):
+        # If dict wraps a single obvious list of records (e.g. {"items": [...], "meta": {...}}), prefer that
+        list_candidates = [
+            v for v in raw.values()
+            if isinstance(v, list) and len(v) > 0 and all(isinstance(x, dict) for x in v[:25])
+        ]
+        if list_candidates:
+            best = max(list_candidates, key=len)
+            return _normalize_any_to_df(best)
+        # If dict values are all simple lists/primitives of huge length (e.g. {"title1": "text", ...}), make clean key/value table
+        if len(raw) > 8 or any(isinstance(v, (dict, list)) for v in raw.values()):
+            rows = []
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    row = {"key": str(k)}
+                    for sk, sv in v.items():
+                        row[str(sk)] = _cell_to_text(sv, 0)
+                    rows.append(row)
+                else:
+                    rows.append({"key": str(k), "value": _cell_to_text(v, 0)})
+            return pd.DataFrame(rows)
+        try:
+            return pd.json_normalize([raw], max_level=2)
+        except Exception:
+            return pd.DataFrame([{"key": str(k), "value": _cell_to_text(v, 0)} for k, v in raw.items()])
+
+    return pd.DataFrame([{"value": raw}])
+
+
+def _sanitize_col_xml(name: Any, idx: int) -> str:
+    import re as _re
+    s = _re.sub(r"[^A-Za-z0-9_]+", "_", str(name)).strip("_")
+    if not s or s[0].isdigit():
+        s = f"col_{idx}_{s}" if s else f"col_{idx}"
+    return s
+
+
+def _sanitize_df_for_excel(df):
+    import re as _re
+    import pandas as pd
+    ctrl_re = _re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+    clean = df.copy()
+    for col in clean.columns:
+        if clean[col].dtype == object or pd.api.types.is_string_dtype(clean[col]):
+            clean[col] = clean[col].map(
+                lambda v: ctrl_re.sub("", _cell_to_text(v, 32000)) if v is not None else v
+            )
+    return clean
+
+
 def _load_dataframe(src: Path, ext: str):
     import pandas as pd
 
     if ext == "csv":
-        return pd.read_csv(src)
+        try:
+            return pd.read_csv(src, encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            return pd.read_csv(src, encoding="latin-1")
     if ext == "tsv":
-        return pd.read_csv(src, sep="\t")
+        try:
+            return pd.read_csv(src, sep="\t", encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            return pd.read_csv(src, sep="\t", encoding="latin-1")
     if ext == "xlsx":
         return pd.read_excel(src)
     if ext == "xls":
@@ -161,39 +284,47 @@ def _load_dataframe(src: Path, ext: str):
     if ext == "ods":
         return pd.read_excel(src, engine="odf")
     if ext == "json":
-        raw = json.loads(src.read_text(encoding="utf-8", errors="replace"))
-        if isinstance(raw, list):
-            return pd.json_normalize(raw)
-        if isinstance(raw, dict):
-            # Look for first list value or wrap single object
-            for v in raw.values():
-                if isinstance(v, list) and v and isinstance(v[0], dict):
-                    return pd.json_normalize(v)
-            return pd.json_normalize([raw])
+        text = src.read_text(encoding="utf-8-sig", errors="replace").strip()
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError:
+            # Handle newline-delimited JSON saved with .json extension
+            rows = [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+            raw = rows
+        return _normalize_any_to_df(raw)
     if ext == "jsonl":
-        rows = [json.loads(ln) for ln in src.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        return pd.json_normalize(rows)
+        rows = [json.loads(ln) for ln in src.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
+        return _normalize_any_to_df(rows)
     if ext in ("yaml", "yml"):
         import yaml
-        raw = yaml.safe_load(src.read_text(encoding="utf-8", errors="replace"))
-        if isinstance(raw, list):
-            return pd.json_normalize(raw)
-        return pd.json_normalize([raw or {}])
+        raw = yaml.safe_load(src.read_text(encoding="utf-8-sig", errors="replace"))
+        return _normalize_any_to_df(raw)
     if ext == "xml":
         return pd.read_xml(src)
     raise ValueError(f"Cannot parse .{ext} as structured tabular data.")
 
 
-def _dataframe_to_styled_html(df, title: str = "Data") -> str:
-    table_html = df.head(500).to_html(index=False, border=0, classes="folio-table")
+def _dataframe_to_styled_html(df, title: str = "Data", max_rows: int = 300, max_cols: int = 12) -> str:
+    total_rows = len(df)
+    total_cols = len(df.columns)
+    sub = df.head(max_rows).iloc[:, :max_cols].copy()
+    for col in sub.columns:
+        sub[col] = sub[col].map(lambda v: _cell_to_text(v, 220))
+    safe_title = str(title).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    notes = []
+    if total_rows > max_rows:
+        notes.append(f"showing first {max_rows:,} of {total_rows:,} rows")
+    if total_cols > max_cols:
+        notes.append(f"first {max_cols} of {total_cols} columns")
+    note_html = f"<p style='color:#666;font-size:8pt;margin:4px 0 10px'>Note: {', '.join(notes)} — export to CSV/XLSX for full dataset.</p>" if notes else ""
+    table_html = sub.to_html(index=False, border=0, classes="folio-table", escape=True)
     return f"""<!doctype html><html><head><meta charset='utf-8'><style>
-    body {{ font-family: 'Liberation Sans', sans-serif; font-size: 9pt; color: #16161a; margin: 20px; }}
-    h1 {{ font-size: 14pt; margin: 0 0 12px 0; }}
-    table.folio-table {{ border-collapse: collapse; width: 100%; }}
-    table.folio-table th, table.folio-table td {{ border: 1px solid #d5d3cc; padding: 5px 7px; text-align: left; }}
+    body {{ font-family: 'Liberation Sans', sans-serif; font-size: 8.5pt; color: #16161a; margin: 16px; }}
+    h1 {{ font-size: 13pt; margin: 0 0 6px 0; }}
+    table.folio-table {{ border-collapse: collapse; width: 100%; table-layout: fixed; word-wrap: break-word; }}
+    table.folio-table th, table.folio-table td {{ border: 1px solid #d5d3cc; padding: 4px 6px; text-align: left; vertical-align: top; }}
     table.folio-table th {{ background: #f2f1ec; font-weight: 700; }}
-    table.folio-table tr:nth-child(even) td {{ background: #faf9f6; }}
-    </style></head><body><h1>{title}</h1>{table_html}</body></html>"""
+    </style></head><body><h1>{safe_title}</h1>{note_html}{table_html}</body></html>"""
 
 
 def _df_to_sql(df, table_name: str) -> str:
@@ -611,18 +742,21 @@ def convert_universal(
             elif t_ext == "tsv":
                 df.to_csv(dst, sep="\t", index=False)
             elif t_ext == "json":
-                df.to_json(dst, orient="records", indent=2)
+                df.to_json(dst, orient="records", indent=2, force_ascii=False)
             elif t_ext == "jsonl":
-                df.to_json(dst, orient="records", lines=True)
+                df.to_json(dst, orient="records", lines=True, force_ascii=False)
             elif t_ext in ("yaml", "yml"):
                 import yaml
-                dst.write_text(yaml.safe_dump(df.to_dict(orient="records"), sort_keys=False, allow_unicode=True), encoding="utf-8")
+                clean_rows = json.loads(df.to_json(orient="records", force_ascii=False))
+                dst.write_text(yaml.safe_dump(clean_rows, sort_keys=False, allow_unicode=True), encoding="utf-8")
             elif t_ext == "xml":
-                df.to_xml(dst, index=False)
+                xml_df = _sanitize_df_for_excel(df)
+                xml_df.columns = [_sanitize_col_xml(c, i) for i, c in enumerate(xml_df.columns)]
+                xml_df.to_xml(dst, index=False)
             elif t_ext == "xlsx":
-                df.to_excel(dst, index=False)
+                _sanitize_df_for_excel(df).to_excel(dst, index=False)
             elif t_ext == "ods":
-                df.to_excel(dst, index=False, engine="odf")
+                _sanitize_df_for_excel(df).to_excel(dst, index=False, engine="odf")
             elif t_ext == "html":
                 dst.write_text(_dataframe_to_styled_html(df, stem), encoding="utf-8")
             elif t_ext == "md":

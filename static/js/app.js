@@ -414,6 +414,7 @@ function renderConvertView() {
         <div style="min-width:0">
           <div class="q-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
           <div class="q-meta">${escapeHtml(describeFileMeta(f))}${q.status === "done" && q.result ? ` → ${fmtBytes(q.result.size)}` : ""}</div>
+          ${q.status === "err" && q.error ? `<div class="q-meta text-red" style="margin-top:2px;white-space:normal">${escapeHtml(q.error)}</div>` : ""}
         </div>
       </div>
       <div class="q-to">
