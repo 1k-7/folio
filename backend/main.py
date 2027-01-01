@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import secrets
 import shutil
 import time
+import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -175,6 +177,7 @@ def capabilities():
     return {
         "app_name": config.APP_NAME,
         "max_upload_mb": config.MAX_UPLOAD_MB,
+        "upload_chunk_mb": config.UPLOAD_CHUNK_MB,
         "file_ttl_seconds": config.FILE_TTL_SECONDS,
         "engines": detect_engines(),
         "ocr_languages": get_tesseract_langs(),
@@ -185,7 +188,16 @@ def capabilities():
     }
 
 
-# ─── Upload / Sample / Render / Download / History ───────────────────────────
+# ─── Upload / Chunked Upload / Sample / Render / Download / History ──────────
+_CHUNK_ID_RE = re.compile(r"^[a-f0-9]{16,32}$")
+
+
+def _chunk_dir(upload_id: str) -> Path:
+    if not _CHUNK_ID_RE.match(upload_id):
+        raise HTTPException(status_code=400, detail="Invalid upload identifier.")
+    return config.TMP_DIR / f"chunk_{upload_id}"
+
+
 @app.post("/api/upload")
 async def upload_files(files: List[UploadFile] = File(...)):
     results = []
@@ -212,6 +224,104 @@ async def upload_files(files: List[UploadFile] = File(...)):
         finally:
             shutil.rmtree(work, ignore_errors=True)
     return {"files": results}
+
+
+@app.post("/api/upload/init")
+async def upload_init(payload: Dict[str, Any]):
+    filename = sanitize_filename(payload.get("filename") or "upload.bin")
+    size = int(payload.get("size") or 0)
+    if size < 0:
+        raise HTTPException(status_code=400, detail="Invalid file size.")
+    if size > config.MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{filename} exceeds the {config.MAX_UPLOAD_MB} MB upload limit.",
+        )
+    upload_id = uuid.uuid4().hex[:24]
+    cdir = _chunk_dir(upload_id)
+    cdir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "upload_id": upload_id,
+        "filename": filename,
+        "size": size,
+        "chunk_size": config.UPLOAD_CHUNK_BYTES,
+        "created_at": time.time(),
+    }
+    (cdir / "session.json").write_text(json.dumps(meta), encoding="utf-8")
+    return meta
+
+
+@app.post("/api/upload/chunk/{upload_id}")
+async def upload_chunk(
+    upload_id: str,
+    index: int = Query(..., ge=0, le=50000),
+    chunk: UploadFile = File(...),
+):
+    cdir = _chunk_dir(upload_id)
+    meta_p = cdir / "session.json"
+    if not meta_p.exists():
+        raise HTTPException(status_code=404, detail="Upload session not found or expired.")
+    part_path = cdir / f"part_{index:06d}"
+    max_chunk = min(config.MAX_UPLOAD_BYTES, 80 * 1024 * 1024)
+    written = 0
+    with open(part_path, "wb") as f:
+        while True:
+            buf = await chunk.read(1024 * 1024)
+            if not buf:
+                break
+            written += len(buf)
+            if written > max_chunk:
+                part_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=413, detail="Chunk exceeds maximum allowed chunk size.")
+            f.write(buf)
+    # Guard cumulative uploaded bytes
+    total_so_far = sum(p.stat().st_size for p in cdir.glob("part_*"))
+    if total_so_far > config.MAX_UPLOAD_BYTES:
+        shutil.rmtree(cdir, ignore_errors=True)
+        raise HTTPException(status_code=413, detail=f"Total upload exceeds {config.MAX_UPLOAD_MB} MB limit.")
+    return {"upload_id": upload_id, "index": index, "received": written}
+
+
+@app.post("/api/upload/complete/{upload_id}")
+async def upload_complete(upload_id: str):
+    cdir = _chunk_dir(upload_id)
+    meta_p = cdir / "session.json"
+    if not meta_p.exists():
+        raise HTTPException(status_code=404, detail="Upload session not found or expired.")
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    parts = sorted(cdir.glob("part_*"))
+    if not parts:
+        raise HTTPException(status_code=400, detail="No chunks received for this upload.")
+    work = create_temp_work_dir("assemble_")
+    try:
+        dest = work / meta["filename"]
+        total = 0
+        with open(dest, "wb") as out:
+            for p in parts:
+                with open(p, "rb") as src:
+                    shutil.copyfileobj(src, out, length=1024 * 1024)
+                total += p.stat().st_size
+        if total > config.MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"File exceeds {config.MAX_UPLOAD_MB} MB limit.")
+        if meta["size"] > 0 and total != meta["size"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Upload incomplete: received {total} of {meta['size']} bytes.",
+            )
+        rec = register_file(dest, meta["filename"], kind="upload", move=True)
+        return {"file": rec}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(cdir, ignore_errors=True)
+
+
+@app.delete("/api/upload/{upload_id}")
+def upload_abort(upload_id: str):
+    cdir = _chunk_dir(upload_id)
+    if cdir.exists():
+        shutil.rmtree(cdir, ignore_errors=True)
+        return {"aborted": True}
+    return {"aborted": False}
 
 
 @app.post("/api/sample")

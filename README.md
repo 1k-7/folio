@@ -25,7 +25,7 @@ ingress:
   - service: http_status:404
 ```
 
-*(Note: Cloudflare Free/Pro plans cap single HTTP request uploads at **100 MB**.)*
+*(Files over **20 MB** automatically upload in **16 MB chunks**, smoothly bypassing Cloudflare's 100 MB per-request upload cap up to `FOLIO_MAX_UPLOAD_MB`.)*
 
 ## Alternative Deployment (Docker + Caddy)
 

@@ -358,13 +358,23 @@ function switchView(view) {
 // ─── Upload & Smart Tool Routing ──────────────────────────────────────────────
 async function handleUploadedFileList(fileList) {
   const arr = Array.from(fileList);
-  toast(`Uploading ${arr.length} file${arr.length > 1 ? "s" : ""}…`, "info", 1800);
+  const totalBytes = arr.reduce((s, f) => s + (f.size || 0), 0);
+  const progressToast = toast(
+    `Uploading ${arr.length} file${arr.length > 1 ? "s" : ""} (${fmtBytes(totalBytes)})…`,
+    "info",
+    0,
+  );
   try {
-    const recs = await uploadFiles(arr);
+    const recs = await uploadFiles(arr, ({ file, loaded, total, chunk, totalChunks }) => {
+      const pct = Math.round((loaded / Math.max(1, total)) * 100);
+      progressToast?.update(`Uploading ${file.name} — ${pct}% (${chunk}/${totalChunks} chunks)`);
+    });
+    progressToast?.close();
     addFilesToWorkspace(recs);
     toast(`Loaded ${recs.length} file${recs.length > 1 ? "s" : ""}`, "ok");
   } catch (err) {
-    toast(err.message, "error");
+    progressToast?.close();
+    toast(err.message, "error", 5200);
   }
 }
 

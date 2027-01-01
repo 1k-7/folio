@@ -76,15 +76,15 @@ PROXY_MODE="${PROXY_MODE:-2}"
 CF_TOKEN=""
 if [[ "$PROXY_MODE" == "2" ]]; then
   echo ""
-  if [[ "$MAX_MB" -gt 100 ]]; then
-    warn "Note: Cloudflare free/pro plans cap single HTTP uploads at 100 MB through cloudflared."
-  fi
-  echo "  Create a tunnel in Cloudflare Zero Trust -> Networks -> Tunnels -> Docker,"
-  echo "  add a Public Hostname '${DOMAIN}' -> http://folio:8000, and paste the token."
-  read -rsp "  Cloudflare Tunnel token: " CF_TOKEN
+  echo "  Large files (>20 MB) auto-upload in 16 MB chunks, bypassing Cloudflare's 100 MB cap."
+  echo "  • With a Zero Trust token: Cloudflare Zero Trust -> Networks -> Tunnels -> Create -> Docker,"
+  echo "    add Public Hostname '${DOMAIN}' -> http://folio:8000, and paste the token below."
+  echo "  • No token yet (or want CLI login with no dashboard)? Leave blank to switch to Option 3."
+  read -rsp "  Cloudflare Tunnel token (or Enter for Option 3): " CF_TOKEN
   echo ""
   if [[ -z "$CF_TOKEN" ]]; then
-    fail "Cloudflare Tunnel token cannot be empty for Option 2."
+    warn "No token entered — switching to Option 3 (app on 127.0.0.1:8000 for host cloudflared)."
+    PROXY_MODE="3"
   fi
 fi
 
