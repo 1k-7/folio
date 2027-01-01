@@ -21,8 +21,22 @@ from typing import Any, Dict, List, Optional
 import fitz
 from PIL import Image, ImageOps
 
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
 from .config import SUBPROCESS_TIMEOUT_SECONDS
 from .engines import detect_extension, find_libreoffice_bin, find_magick_bin, get_category
+from .security import (
+    MAX_ARCHIVE_FILES,
+    MAX_ARCHIVE_RATIO,
+    MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+    is_safe_subpath,
+    safe_parse_xml_to_df,
+    safe_subprocess_env,
+    sanitize_html_for_render,
+    sanitize_svg_bytes,
+    validate_media_options,
+    write_safe_lo_profile,
+)
 
 try:
     import pillow_heif
@@ -37,19 +51,26 @@ def _run_libreoffice(src: Path, target_ext: str, work_dir: Path) -> Path:
         raise RuntimeError("LibreOffice is not installed on this server.")
     out_dir = work_dir / f"lo_{abs(hash(str(src))) % 99999}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Isolated user profile prevents LibreOffice lock contention on concurrent jobs
+    # Isolated hardened user profile: disables macros, automatic external links, and lock contention
     profile = work_dir / f"lo_prof_{abs(hash(str(src))) % 99999}"
+    write_safe_lo_profile(profile)
     cmd = [
         lo,
         f"-env:UserInstallation=file://{profile}",
         "--headless",
+        "--norestore",
+        "--nolockcheck",
         "--convert-to",
         target_ext,
         "--outdir",
         str(out_dir),
         str(src),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True,
+        timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        env=safe_subprocess_env(),
+    )
     expected = out_dir / f"{src.stem}.{target_ext}"
     if expected.exists():
         return expected
@@ -71,6 +92,24 @@ _PANDOC_FMT_MAP = {
 }
 
 
+_PANDOC_TEMPLATE_TARGETS = {"docx", "odt", "epub", "pptx"}
+
+
+def _strip_pandoc_ast_images(node: Any) -> Any:
+    """Remove external/file Image targets from Pandoc JSON AST so step-2 writers can never SSRF or LFI."""
+    if isinstance(node, list):
+        return [_strip_pandoc_ast_images(x) for x in node]
+    if isinstance(node, dict):
+        if node.get("t") == "Image" and isinstance(node.get("c"), list) and len(node["c"]) >= 3:
+            target = node["c"][2]
+            url = target[0] if isinstance(target, list) and target else ""
+            if not (isinstance(url, str) and url.startswith("data:image/")):
+                # Replace with alt text span
+                return {"t": "Span", "c": [["", [], []], _strip_pandoc_ast_images(node["c"][1])]}
+        return {k: _strip_pandoc_ast_images(v) for k, v in node.items()}
+    return node
+
+
 def _run_pandoc(src: Path, dst: Path, from_fmt: Optional[str] = None, to_fmt: Optional[str] = None) -> bool:
     if not shutil.which("pandoc"):
         return False
@@ -78,24 +117,62 @@ def _run_pandoc(src: Path, dst: Path, from_fmt: Optional[str] = None, to_fmt: Op
     t_ext = detect_extension(dst.name)
     in_f = from_fmt or _PANDOC_FMT_MAP.get(s_ext)
     out_f = to_fmt or _PANDOC_FMT_MAP.get(t_ext)
-    # Note: gfm is preferred for reading md; for writing, pandoc supports gfm cleanly too
-    cmd = ["pandoc", str(src), "-o", str(dst)]
-    if in_f:
-        cmd.extend(["-f", in_f])
-    if out_f:
-        cmd.extend(["-t", out_f])
-    if t_ext in ("html", "htm", "epub", "fb2", "man"):
-        cmd.append("--standalone")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
-    if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
-        return True
-    # Retry without explicit format flags if alias failed
-    if in_f or out_f:
-        cmd2 = ["pandoc", str(src), "-o", str(dst)]
-        if t_ext in ("html", "htm", "epub"):
-            cmd2.append("--standalone")
-        proc2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
-        return proc2.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+    env = safe_subprocess_env()
+
+    # For container outputs needing Pandoc's bundled data templates (docx/odt/epub/pptx),
+    # parse under --sandbox to JSON AST first (blocks ALL ..include / #+INCLUDE / \input / SSRF),
+    # strip external/file Image nodes, then serialize JSON AST -> target container.
+    if t_ext in _PANDOC_TEMPLATE_TARGETS:
+        attempts = [in_f] if in_f else []
+        if s_ext in ("md", "markdown"):
+            attempts.append("gfm-yaml_metadata_block")
+        attempts.append(None)
+        for fmt_try in attempts:
+            ast_cmd = ["pandoc", "--sandbox", str(src), "-t", "json"]
+            if fmt_try:
+                ast_cmd.extend(["-f", fmt_try])
+            ast_proc = subprocess.run(
+                ast_cmd, capture_output=True, text=True,
+                timeout=SUBPROCESS_TIMEOUT_SECONDS, env=env,
+            )
+            if ast_proc.returncode == 0 and ast_proc.stdout.strip():
+                try:
+                    ast_obj = json.loads(ast_proc.stdout)
+                    ast_clean = json.dumps(_strip_pandoc_ast_images(ast_obj))
+                except Exception:
+                    continue
+                out_cmd = ["pandoc", "-f", "json", "-o", str(dst)]
+                if out_f:
+                    out_cmd.extend(["-t", out_f])
+                if t_ext == "epub":
+                    out_cmd.append("--standalone")
+                out_proc = subprocess.run(
+                    out_cmd, input=ast_clean, capture_output=True, text=True,
+                    timeout=SUBPROCESS_TIMEOUT_SECONDS, env=env,
+                )
+                if out_proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                    return True
+        return False
+
+    # All other targets run directly under --sandbox
+    in_attempts = [in_f] if in_f else []
+    if s_ext in ("md", "markdown"):
+        in_attempts.append("gfm-yaml_metadata_block")
+    in_attempts.append(None)
+    for fmt_try in in_attempts:
+        cmd = ["pandoc", "--sandbox", str(src), "-o", str(dst)]
+        if fmt_try:
+            cmd.extend(["-f", fmt_try])
+        if out_f:
+            cmd.extend(["-t", out_f])
+        if t_ext in ("html", "htm", "fb2", "man"):
+            cmd.append("--standalone")
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS, env=env,
+        )
+        if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+            return True
     return False
 
 
@@ -124,7 +201,7 @@ def convert_file_to_pdf(src: Path, dst: Path, work_dir: Optional[Path] = None) -
 
         if ext in ("html", "htm"):
             from .pdf_ops import markup_to_pdf
-            txt = src.read_text(encoding="utf-8-sig", errors="replace")
+            txt = sanitize_html_for_render(src.read_text(encoding="utf-8-sig", errors="replace"))
             return markup_to_pdf(txt, dst, work_dir, source_type="html")
 
         if ext in ("csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "toml", "ini"):
@@ -334,7 +411,7 @@ def _load_dataframe(src: Path, ext: str):
         rows = [{"section": sec, "key": k, "value": v} for sec in cp.sections() for k, v in cp.items(sec)]
         return pd.DataFrame(rows or [{"section": "", "key": "", "value": ""}])
     if ext == "xml":
-        return pd.read_xml(src)
+        return safe_parse_xml_to_df(src)
     raise ValueError(f"Cannot parse .{ext} as structured tabular data.")
 
 
@@ -405,13 +482,15 @@ def _convert_image(
     if t_ext == "jpeg":
         t_ext = "jpg"
 
-    # SVG -> raster / PDF
+    # SVG -> raster / PDF (sanitized + unsafe=False prevents XXE/LFI/SSRF)
     if src_ext == "svg":
         import cairosvg
+        svg_bytes = sanitize_svg_bytes(src.read_bytes())
+        out_w = max(16, min(4096, int(max_width))) if max_width else 1600
         if t_ext == "pdf":
-            cairosvg.svg2pdf(url=str(src), write_to=str(dst))
+            cairosvg.svg2pdf(bytestring=svg_bytes, write_to=str(dst), unsafe=False)
             return {"engine": "cairosvg"}
-        png_bytes = cairosvg.svg2png(url=str(src), output_width=max_width or 1600)
+        png_bytes = cairosvg.svg2png(bytestring=svg_bytes, output_width=out_w, unsafe=False)
         with Image.open(io.BytesIO(png_bytes)) as im:
             return _save_pil_image(im, dst, t_ext, quality, max_width, max_height, strip_exif)
 
@@ -421,21 +500,35 @@ def _convert_image(
             im = ImageOps.exif_transpose(im)
             return _save_pil_image(im, dst, t_ext, quality, max_width, max_height, strip_exif)
     except Exception:
-        # Fallback to ImageMagick for PSD, XCF, EPS, exotic formats
+        # Block dangerous ImageMagick input coders (no Ghostscript/delegate/scripted reads)
+        if src_ext in ("eps", "ps", "mvg", "msl", "svg", "pdf", "xps", "txt"):
+            raise ValueError(f"Reading .{src_ext} via ImageMagick fallback is disabled for security.")
         mag = find_magick_bin()
         if not mag:
             raise
-        cmd = [mag, str(src)]
+        cmd = [
+            mag,
+            "-limit", "thread", "2",
+            "-limit", "time", "45",
+            "-limit", "memory", "256MiB",
+            "-limit", "map", "512MiB",
+            "-limit", "disk", "512MiB",
+            str(src),
+        ]
         if strip_exif:
             cmd.append("-strip")
         if max_width or max_height:
-            w_s = str(max_width or "")
-            h_s = str(max_height or "")
+            w_s = str(max(16, min(8192, int(max_width)))) if max_width else ""
+            h_s = str(max(16, min(8192, int(max_height)))) if max_height else ""
             cmd.extend(["-resize", f"{w_s}x{h_s}>"])
         if t_ext in ("jpg", "webp", "avif"):
-            cmd.extend(["-quality", str(quality)])
+            cmd.extend(["-quality", str(max(1, min(100, int(quality))))])
         cmd.append(str(dst))
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=min(60, SUBPROCESS_TIMEOUT_SECONDS),
+            env=safe_subprocess_env(),
+        )
         if proc.returncode != 0 or not dst.exists():
             raise RuntimeError(f"Image conversion failed: {(proc.stderr or proc.stdout)[:240]}")
         return {"engine": "imagemagick"}
@@ -550,15 +643,17 @@ def _convert_media(
     if not shutil.which("ffmpeg"):
         raise RuntimeError("FFmpeg is not installed on this server.")
     t_ext = target_ext.lower().lstrip(".")
+    safe_opts = validate_media_options(options or {})
     # ALAC lives inside an .m4a container
     actual_dst = dst.with_suffix(".m4a") if t_ext == "alac" else dst
-    cmd = ["ffmpeg", "-y", "-i", str(src)]
+    # -nostdin -protocol_whitelist file,pipe prevents HLS/playlist SSRF & local file read tricks
+    cmd = ["ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-max_alloc", "536870912", "-i", str(src)]
 
-    # Optional trim
-    if options.get("start_time"):
-        cmd.extend(["-ss", str(options["start_time"])])
-    if options.get("end_time"):
-        cmd.extend(["-to", str(options["end_time"])])
+    # Optional trim (validated)
+    if safe_opts.get("start_time"):
+        cmd.extend(["-ss", safe_opts["start_time"]])
+    if safe_opts.get("end_time"):
+        cmd.extend(["-to", safe_opts["end_time"]])
 
     audio_targets = (
         "mp3", "wav", "flac", "m4a", "aac", "alac", "ogg", "opus",
@@ -568,22 +663,22 @@ def _convert_media(
     if t_ext in ("png", "jpg"):
         cmd.extend(["-frames:v", "1", "-q:v", "2", str(actual_dst)])
     elif t_ext == "gif":
-        fps = int(options.get("fps", 12))
-        width = int(options.get("max_width") or 480)
+        fps = safe_opts["fps"]
+        width = min(1280, safe_opts["max_width"] or 480)
         vf = f"fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
         cmd.extend(["-vf", vf, "-loop", "0", str(actual_dst)])
     elif t_ext == "webp":
-        fps = int(options.get("fps", 12))
-        width = int(options.get("max_width") or 480)
+        fps = safe_opts["fps"]
+        width = min(1280, safe_opts["max_width"] or 480)
         cmd.extend(["-vf", f"fps={fps},scale={width}:-1:flags=lanczos", "-c:v", "libwebp_anim", "-loop", "0", "-q:v", "70", "-an", str(actual_dst)])
     elif t_ext == "apng":
-        fps = int(options.get("fps", 10))
-        width = int(options.get("max_width") or 480)
+        fps = min(15, safe_opts["fps"])
+        width = min(960, safe_opts["max_width"] or 480)
         cmd.extend(["-vf", f"fps={fps},scale={width}:-1:flags=lanczos", "-f", "apng", "-plays", "0", "-an", str(actual_dst)])
     elif t_ext in audio_targets:
         cmd.append("-vn")
-        br = str(options.get("audio_bitrate", "192k"))
-        sr = options.get("sample_rate")
+        br = safe_opts["audio_bitrate"]
+        sr = safe_opts.get("sample_rate")
         if sr:
             cmd.extend(["-ar", str(sr)])
         if t_ext == "mp3":
@@ -610,8 +705,8 @@ def _convert_media(
             cmd.extend(["-codec:a", "libopus", "-b:a", br])
         cmd.append(str(actual_dst))
     else:
-        crf = str(options.get("crf", 24))
-        scale_w = options.get("max_width")
+        crf = str(safe_opts["crf"])
+        scale_w = safe_opts.get("max_width")
         if scale_w:
             cmd.extend(["-vf", f"scale={int(scale_w)}:-2"])
         if t_ext in ("mp4", "m4v"):
@@ -637,7 +732,11 @@ def _convert_media(
             cmd.extend(["-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-r", "25", "-q:v", "4", "-c:a", "pcm_s16le", "-ar", "48000"])
         cmd.append(str(actual_dst))
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True,
+        timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        env=safe_subprocess_env(),
+    )
     if proc.returncode != 0 or not actual_dst.exists():
         raise RuntimeError(f"FFmpeg conversion failed: {(proc.stderr or '')[-260:]}")
     if actual_dst != dst:
@@ -648,50 +747,125 @@ def _convert_media(
 def _extract_archive_to_dir(src: Path, extract_dir: Path) -> int:
     extract_dir.mkdir(parents=True, exist_ok=True)
     ext = detect_extension(src.name)
+    src_size = max(1, src.stat().st_size)
+    max_total = MAX_ARCHIVE_UNCOMPRESSED_BYTES
+
+    def _check_extracted_limits(root: Path) -> int:
+        count = 0
+        total = 0
+        for p in list(root.rglob("*")):
+            if p.is_symlink():
+                p.unlink(missing_ok=True)
+                continue
+            if p.is_file():
+                count += 1
+                total += p.stat().st_size
+                if count > MAX_ARCHIVE_FILES:
+                    raise ValueError(f"Archive exceeds maximum allowed file count ({MAX_ARCHIVE_FILES}).")
+                if total > max_total:
+                    raise ValueError(f"Archive uncompressed size exceeds {max_total // (1024 * 1024)} MB safety limit.")
+        return count
+
     if ext == "zip" and zipfile.is_zipfile(src):
         with zipfile.ZipFile(src, "r") as zf:
-            # Safe extraction (prevent zip slip)
+            total_uncompressed = 0
+            count = 0
             for member in zf.infolist():
-                target = (extract_dir / member.filename).resolve()
-                if not str(target).startswith(str(extract_dir.resolve())):
+                # Skip symlinks (Unix mode 0o120000) and directories
+                if ((member.external_attr >> 16) & 0o170000) == 0o120000:
                     continue
-                zf.extract(member, extract_dir)
+                if member.is_dir():
+                    continue
+                target = (extract_dir / member.filename).resolve()
+                if not is_safe_subpath(extract_dir, target):
+                    continue
+                count += 1
+                if count > MAX_ARCHIVE_FILES:
+                    raise ValueError(f"Archive exceeds maximum allowed file count ({MAX_ARCHIVE_FILES}).")
+                total_uncompressed += member.file_size
+                if total_uncompressed > max_total:
+                    raise ValueError(f"Archive uncompressed size exceeds {max_total // (1024 * 1024)} MB safety limit.")
+                if member.compress_size > 0 and (member.file_size / member.compress_size) > MAX_ARCHIVE_RATIO and member.file_size > 10 * 1024 * 1024:
+                    raise ValueError("Archive rejected: suspicious compression ratio (possible zip bomb).")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                written = 0
+                with zf.open(member, "r") as fin, open(target, "wb") as fout:
+                    while True:
+                        buf = fin.read(65536)
+                        if not buf:
+                            break
+                        written += len(buf)
+                        if written > max_total:
+                            raise ValueError("Archive extraction exceeded size safety limit.")
+                        fout.write(buf)
     elif ext in ("tar", "gz", "tgz", "tar.gz", "bz2", "tbz2", "tar.bz2", "xz", "txz", "tar.xz"):
         try:
             with tarfile.open(src, "r:*") as tf:
+                count = 0
+                total_uncompressed = 0
                 for member in tf.getmembers():
-                    target = (extract_dir / member.name).resolve()
-                    if not str(target).startswith(str(extract_dir.resolve())):
+                    # Reject symlinks, hardlinks, FIFOs, and device nodes
+                    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                         continue
-                    tf.extract(member, extract_dir)
+                    target = (extract_dir / member.name).resolve()
+                    if not is_safe_subpath(extract_dir, target):
+                        continue
+                    if member.isfile():
+                        count += 1
+                        total_uncompressed += max(0, member.size)
+                        if count > MAX_ARCHIVE_FILES:
+                            raise ValueError(f"Archive exceeds maximum allowed file count ({MAX_ARCHIVE_FILES}).")
+                        if total_uncompressed > max_total:
+                            raise ValueError(f"Archive uncompressed size exceeds {max_total // (1024 * 1024)} MB safety limit.")
+                    tf.extract(member, extract_dir, filter="data")
         except tarfile.ReadError:
             import bz2, gzip, lzma
-            out_file = extract_dir / (src.stem or "output")
+            safe_stem = Path(src.stem or "output").name
+            out_file = extract_dir / safe_stem
             opener = {"gz": gzip.open, "bz2": bz2.open, "xz": lzma.open}.get(ext)
             if not opener:
                 raise
+            cap = min(max_total, max(src_size * int(MAX_ARCHIVE_RATIO), 64 * 1024 * 1024))
+            written = 0
             with opener(src, "rb") as fin, open(out_file, "wb") as fout:
-                shutil.copyfileobj(fin, fout)
+                while True:
+                    buf = fin.read(65536)
+                    if not buf:
+                        break
+                    written += len(buf)
+                    if written > cap:
+                        raise ValueError("Compressed stream exceeded safety size limit (possible decompression bomb).")
+                    fout.write(buf)
     elif ext == "7z":
-        try:
+        if shutil.which("7z"):
+            subprocess.run(
+                ["7z", "x", "-y", "-snl-", f"-o{extract_dir}", "--", str(src)],
+                check=True, capture_output=True,
+                timeout=SUBPROCESS_TIMEOUT_SECONDS,
+                env=safe_subprocess_env(),
+            )
+        else:
             import py7zr
             with py7zr.SevenZipFile(src, mode="r") as sz:
+                total_uncompressed = sum(f.uncompressed for f in sz.list())
+                if total_uncompressed > max_total:
+                    raise ValueError(f"Archive uncompressed size exceeds {max_total // (1024 * 1024)} MB safety limit.")
                 sz.extractall(path=extract_dir)
-        except Exception:
-            if shutil.which("7z"):
-                subprocess.run(["7z", "x", str(src), f"-o{extract_dir}", "-y"], check=True, capture_output=True)
-            else:
-                raise
     elif shutil.which("7z"):
-        subprocess.run(["7z", "x", str(src), f"-o{extract_dir}", "-y"], check=True, capture_output=True)
+        subprocess.run(
+            ["7z", "x", "-y", "-snl-", f"-o{extract_dir}", "--", str(src)],
+            check=True, capture_output=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            env=safe_subprocess_env(),
+        )
     else:
         raise ValueError(f"Unsupported archive format: .{ext}")
-    return sum(1 for p in extract_dir.rglob("*") if p.is_file())
+    return _check_extracted_limits(extract_dir)
 
 
 def pack_directory_to_archive(src_dir: Path, dst: Path, target_ext: str) -> Dict[str, Any]:
     t = target_ext.lower().lstrip(".")
-    files = [p for p in src_dir.rglob("*") if p.is_file()]
+    files = [p for p in src_dir.rglob("*") if p.is_file() and not p.is_symlink() and is_safe_subpath(src_dir, p)]
     if t in ("zip", "extract"):
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
             for f in files:
@@ -700,7 +874,7 @@ def pack_directory_to_archive(src_dir: Path, dst: Path, target_ext: str) -> Dict
         mode_map = {"tar": "w", "tar.gz": "w:gz", "tgz": "w:gz", "tar.bz2": "w:bz2", "tar.xz": "w:xz"}
         with tarfile.open(dst, mode_map[t]) as tf:
             for f in files:
-                tf.add(f, arcname=str(f.relative_to(src_dir)))
+                tf.add(f, arcname=str(f.relative_to(src_dir)), recursive=False)
     elif t == "7z":
         try:
             import py7zr
@@ -709,7 +883,12 @@ def pack_directory_to_archive(src_dir: Path, dst: Path, target_ext: str) -> Dict
                     sz.write(f, arcname=str(f.relative_to(src_dir)))
         except Exception:
             if shutil.which("7z"):
-                subprocess.run(["7z", "a", str(dst), "."], cwd=str(src_dir), check=True, capture_output=True)
+                subprocess.run(
+                    ["7z", "a", "-y", "--", str(dst), "."],
+                    cwd=str(src_dir), check=True, capture_output=True,
+                    timeout=SUBPROCESS_TIMEOUT_SECONDS,
+                    env=safe_subprocess_env(),
+                )
             else:
                 raise
     else:
@@ -889,8 +1068,9 @@ def convert_universal(
         dst = work_dir / f"{stem}.{t_ext}"
         if t_ext in ("srt", "vtt", "ass", "ssa", "lrc") and shutil.which("ffmpeg"):
             proc = subprocess.run(
-                ["ffmpeg", "-y", "-i", str(src), str(dst)],
-                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+                ["ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-i", str(src), str(dst)],
+                capture_output=True, text=True, timeout=min(60, SUBPROCESS_TIMEOUT_SECONDS),
+                env=safe_subprocess_env(),
             )
             if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
                 return dst, dst.name, {"engine": "ffmpeg"}
@@ -1031,6 +1211,25 @@ def convert_universal(
 
     # 9. Documents, Markup & Notebooks <-> Documents / Ebooks / Slides / Images
     if src_cat in ("document", "text"):
+        if src_cat == "text":
+            raw_txt = src.read_text(encoding="utf-8-sig", errors="replace")
+            dst = work_dir / f"{stem}.{t_ext}"
+            if t_ext == "txt":
+                dst.write_text(raw_txt, encoding="utf-8")
+                return dst, dst.name, {"engine": "text"}
+            fenced = f"```{src_ext}\n{raw_txt}\n```\n"
+            if t_ext == "md":
+                dst.write_text(fenced, encoding="utf-8")
+                return dst, dst.name, {"engine": "markdown"}
+            if t_ext in ("html", "docx", "epub") and shutil.which("pandoc"):
+                md_tmp = work_dir / f"{stem}_code.md"
+                md_tmp.write_text(fenced, encoding="utf-8")
+                if _run_pandoc(md_tmp, dst):
+                    return dst, dst.name, {"engine": "pandoc"}
+            if t_ext == "html":
+                esc = raw_txt.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                dst.write_text(f"<!doctype html><html><head><meta charset='utf-8'></head><body><pre>{esc}</pre></body></html>", encoding="utf-8")
+                return dst, dst.name, {"engine": "html"}
         if t_ext in ("png", "jpg", "jpeg"):
             tmp_pdf = work_dir / f"{stem}.pdf"
             convert_file_to_pdf(src, tmp_pdf, work_dir)

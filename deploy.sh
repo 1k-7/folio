@@ -55,8 +55,8 @@ ok "Compose ready ($($DOCKER compose version --short 2>/dev/null || echo 'v2'))"
 
 # ─── Step 2: Gather configuration ─────────────────────────────────────────────
 info "Step 2/6 — Configuration"
-read -rp "  Subdomain for Folio (e.g. pdf.yourdomain.com) [pdf.localhost]: " DOMAIN
-DOMAIN="${DOMAIN:-pdf.localhost}"
+read -rp "  Subdomain for Convert (e.g. convert.yourdomain.com) [convert.localhost]: " DOMAIN
+DOMAIN="${DOMAIN:-convert.localhost}"
 
 read -rp "  Max upload size in MB [500]: " MAX_MB
 MAX_MB="${MAX_MB:-500}"
@@ -106,7 +106,7 @@ fi
 # ─── Step 3: Write .env ───────────────────────────────────────────────────────
 info "Step 3/6 — Writing .env"
 cat > "$SCRIPT_DIR/.env" <<EOF
-FOLIO_APP_NAME=Folio
+FOLIO_APP_NAME=Convert
 FOLIO_STORAGE_DIR=/data
 FOLIO_MAX_UPLOAD_MB=${MAX_MB}
 FOLIO_FILE_TTL_SECONDS=${TTL_SECONDS}
@@ -122,6 +122,9 @@ FOLIO_RATE_LIMIT_READS_PER_MIN=240
 FOLIO_MAX_CONCURRENT_JOBS_PER_IP=2
 FOLIO_MAX_CONCURRENT_JOBS_GLOBAL=4
 FOLIO_PUBLIC_HISTORY=false
+FOLIO_MAX_TOTAL_STORAGE_MB=4096
+FOLIO_MAX_ARCHIVE_FILES=1000
+FOLIO_MAX_ARCHIVE_UNCOMPRESSED_MB=500
 EOF
 if [[ -n "$CF_TOKEN" ]]; then
   echo "TUNNEL_TOKEN=${CF_TOKEN}" >> "$SCRIPT_DIR/.env"
@@ -175,13 +178,24 @@ services:
     command: tunnel --no-autoupdate run
     environment:
       - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    read_only: true
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       - folio
 EOF
   ok "Configured bundled cloudflared tunnel (service URL: http://folio:8000)"
 else
   rm -f "$SCRIPT_DIR/docker-compose.override.yml"
-  ok "App-only mode: Folio will bind to 127.0.0.1:8000"
+  ok "App-only mode: Convert will bind to 127.0.0.1:8000"
 fi
 
 # ─── Step 5: Optional Firewall Hint / Check ───────────────────────────────────

@@ -65,6 +65,13 @@ from .pdf_ops import (
 )
 from .pipeline import execute_pipeline
 from .sample_gen import generate_sample_pdf
+from .security import (
+    ACTIVE_INLINE_EXTS,
+    MAX_BATCH_FILES,
+    MAX_DATA_URL_BYTES,
+    check_storage_quota,
+    scrub_error_message,
+)
 from .storage import (
     cleanup_expired_files,
     create_temp_work_dir,
@@ -85,7 +92,7 @@ def _check_auth(credentials: Optional[HTTPBasicCredentials] = Depends(security))
         raise HTTPException(
             status_code=401,
             detail="Authentication required",
-            headers={"WWW-Authenticate": 'Basic realm="Folio"'},
+            headers={"WWW-Authenticate": 'Basic realm="Convert"'},
         )
     ok_user = secrets.compare_digest(credentials.username, config.BASIC_USER)
     ok_pass = secrets.compare_digest(credentials.password, config.BASIC_PASS)
@@ -93,7 +100,7 @@ def _check_auth(credentials: Optional[HTTPBasicCredentials] = Depends(security))
         raise HTTPException(
             status_code=401,
             detail="Invalid credentials",
-            headers={"WWW-Authenticate": 'Basic realm="Folio"'},
+            headers={"WWW-Authenticate": 'Basic realm="Convert"'},
         )
 
 
@@ -129,11 +136,16 @@ app.middleware("http")(rate_limit_middleware)
 
 
 @app.middleware("http")
-async def _no_stale_static_middleware(request: Request, call_next):
+async def _security_and_cache_middleware(request: Request, call_next):
     response = await call_next(request)
     p = request.url.path
     if p == "/" or p.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     return response
 
 
@@ -168,12 +180,14 @@ def _handle_err(exc: Exception) -> HTTPException:
     if isinstance(exc, HTTPException):
         return exc
     if isinstance(exc, FileNotFoundError):
-        return HTTPException(status_code=404, detail=str(exc))
+        return HTTPException(status_code=404, detail=scrub_error_message(str(exc)))
     if isinstance(exc, PermissionError):
-        return HTTPException(status_code=403, detail=str(exc))
+        return HTTPException(status_code=403, detail=scrub_error_message(str(exc)))
     if isinstance(exc, ValueError):
-        return HTTPException(status_code=400, detail=str(exc))
-    return HTTPException(status_code=500, detail=str(exc))
+        return HTTPException(status_code=400, detail=scrub_error_message(str(exc)))
+    import sys
+    print(f"[convert-error] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    return HTTPException(status_code=500, detail=scrub_error_message(str(exc)))
 
 
 # ─── System & Capabilities ────────────────────────────────────────────────────
@@ -222,6 +236,12 @@ def _chunk_dir(upload_id: str) -> Path:
 
 @app.post("/api/upload")
 async def upload_files(files: List[UploadFile] = File(...)):
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(status_code=400, detail=f"Too many files at once (max {MAX_BATCH_FILES}).")
+    try:
+        check_storage_quota()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=507, detail=str(exc))
     results = []
     for uf in files:
         work = create_temp_work_dir("up_")
@@ -251,7 +271,10 @@ async def upload_files(files: List[UploadFile] = File(...)):
 @app.post("/api/upload/init")
 async def upload_init(payload: Dict[str, Any]):
     filename = sanitize_filename(payload.get("filename") or "upload.bin")
-    size = int(payload.get("size") or 0)
+    try:
+        size = int(payload.get("size") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid file size.")
     if size < 0:
         raise HTTPException(status_code=400, detail="Invalid file size.")
     if size > config.MAX_UPLOAD_BYTES:
@@ -259,6 +282,10 @@ async def upload_init(payload: Dict[str, Any]):
             status_code=413,
             detail=f"{filename} exceeds the {config.MAX_UPLOAD_MB} MB upload limit.",
         )
+    try:
+        check_storage_quota(size)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=507, detail=str(exc))
     upload_id = uuid.uuid4().hex[:24]
     cdir = _chunk_dir(upload_id)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -415,12 +442,20 @@ def render_page(
 def download_file(file_id: str, inline: bool = Query(False)):
     try:
         rec = get_record(file_id)
-        disposition = "inline" if inline else "attachment"
+        ext = (rec.get("ext") or "").lower().lstrip(".")
+        force_attach = ext in ACTIVE_INLINE_EXTS
+        disposition = "attachment" if (force_attach or not inline) else "inline"
+        media_type = "application/octet-stream" if (force_attach and inline) else (rec.get("mime") or "application/octet-stream")
+        headers = {
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "X-Content-Type-Options": "nosniff",
+        }
         return FileResponse(
             Path(rec["path"]),
-            media_type=rec.get("mime") or "application/octet-stream",
+            media_type=media_type,
             filename=rec["name"],
             content_disposition_type=disposition,
+            headers=headers,
         )
     except Exception as exc:
         raise _handle_err(exc)
@@ -441,7 +476,7 @@ async def api_inspect_pdf(file_id: str, request: Request):
 
 
 @app.post("/api/pdf/merge")
-async def api_merge(payload: Dict[str, Any]):
+def api_merge(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("merge_")
     try:
@@ -473,7 +508,7 @@ async def api_merge(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/split")
-async def api_split(payload: Dict[str, Any]):
+def api_split(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("split_")
     try:
@@ -496,7 +531,7 @@ async def api_split(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/organize")
-async def api_organize(payload: Dict[str, Any]):
+def api_organize(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("org_")
     try:
@@ -516,7 +551,7 @@ async def api_organize(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/interleave")
-async def api_interleave(payload: Dict[str, Any]):
+def api_interleave(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("ilv_")
     try:
@@ -537,7 +572,7 @@ async def api_interleave(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/compress")
-async def api_compress(payload: Dict[str, Any]):
+def api_compress(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("cmp_")
     try:
@@ -561,7 +596,7 @@ async def api_compress(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/repair")
-async def api_repair(payload: Dict[str, Any]):
+def api_repair(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("rep_")
     try:
@@ -577,7 +612,7 @@ async def api_repair(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/color")
-async def api_color(payload: Dict[str, Any]):
+def api_color(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("clr_")
     try:
@@ -600,7 +635,7 @@ async def api_color(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/watermark")
-async def api_watermark(payload: Dict[str, Any]):
+def api_watermark(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("wm_")
     try:
@@ -609,7 +644,12 @@ async def api_watermark(payload: Dict[str, Any]):
         out_p = work / f"{stem}_watermarked.pdf"
         img_p: Optional[Path] = None
         if payload.get("image_data_url") and "," in str(payload["image_data_url"]):
-            raw = base64.b64decode(str(payload["image_data_url"]).split(",", 1)[1])
+            b64_part = str(payload["image_data_url"]).split(",", 1)[1]
+            if len(b64_part) > int(MAX_DATA_URL_BYTES * 1.4):
+                raise ValueError("Watermark image exceeds 5 MB limit.")
+            raw = base64.b64decode(b64_part)
+            if len(raw) > MAX_DATA_URL_BYTES:
+                raise ValueError("Watermark image exceeds 5 MB limit.")
             img_p = work / "wm_logo.png"
             img_p.write_bytes(raw)
         detail = watermark_pdf(
@@ -635,7 +675,7 @@ async def api_watermark(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/page-numbers")
-async def api_page_numbers(payload: Dict[str, Any]):
+def api_page_numbers(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("num_")
     try:
@@ -663,7 +703,7 @@ async def api_page_numbers(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/header-footer")
-async def api_header_footer(payload: Dict[str, Any]):
+def api_header_footer(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("hf_")
     try:
@@ -694,7 +734,7 @@ async def api_header_footer(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/sign-annotate")
-async def api_sign_annotate(payload: Dict[str, Any]):
+def api_sign_annotate(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("sig_")
     try:
@@ -714,7 +754,7 @@ async def api_sign_annotate(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/redact")
-async def api_redact(payload: Dict[str, Any]):
+def api_redact(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("red_")
     try:
@@ -741,7 +781,7 @@ async def api_redact(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/crop")
-async def api_crop(payload: Dict[str, Any]):
+def api_crop(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("crp_")
     try:
@@ -765,7 +805,7 @@ async def api_crop(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/resize")
-async def api_resize(payload: Dict[str, Any]):
+def api_resize(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("rsz_")
     try:
@@ -789,7 +829,7 @@ async def api_resize(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/nup")
-async def api_nup(payload: Dict[str, Any]):
+def api_nup(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("nup_")
     try:
@@ -815,7 +855,7 @@ async def api_nup(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/protect")
-async def api_protect(payload: Dict[str, Any]):
+def api_protect(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("enc_")
     try:
@@ -840,7 +880,7 @@ async def api_protect(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/unlock")
-async def api_unlock(payload: Dict[str, Any]):
+def api_unlock(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("dec_")
     try:
@@ -856,7 +896,7 @@ async def api_unlock(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/sanitize")
-async def api_sanitize(payload: Dict[str, Any]):
+def api_sanitize(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("san_")
     try:
@@ -872,7 +912,7 @@ async def api_sanitize(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/flatten")
-async def api_flatten(payload: Dict[str, Any]):
+def api_flatten(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("flt_")
     try:
@@ -893,7 +933,7 @@ async def api_flatten(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/metadata")
-async def api_metadata(payload: Dict[str, Any]):
+def api_metadata(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("meta_")
     try:
@@ -914,7 +954,7 @@ async def api_metadata(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/form-fill")
-async def api_form_fill(payload: Dict[str, Any]):
+def api_form_fill(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("frm_")
     try:
@@ -935,7 +975,7 @@ async def api_form_fill(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/ocr")
-async def api_ocr(payload: Dict[str, Any]):
+def api_ocr(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("ocr_")
     try:
@@ -959,7 +999,7 @@ async def api_ocr(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/extract-images")
-async def api_extract_images(payload: Dict[str, Any]):
+def api_extract_images(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("exi_")
     try:
@@ -975,7 +1015,7 @@ async def api_extract_images(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/to-images")
-async def api_pdf_to_images(payload: Dict[str, Any]):
+def api_pdf_to_images(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("p2i_")
     try:
@@ -1004,7 +1044,7 @@ async def api_pdf_to_images(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/extract-tables")
-async def api_extract_tables(payload: Dict[str, Any]):
+def api_extract_tables(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("tbl_")
     try:
@@ -1021,7 +1061,7 @@ async def api_extract_tables(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/to-markdown")
-async def api_pdf_to_md(payload: Dict[str, Any]):
+def api_pdf_to_md(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("p2m_")
     try:
@@ -1040,7 +1080,7 @@ async def api_pdf_to_md(payload: Dict[str, Any]):
 
 
 @app.post("/api/pdf/compare")
-async def api_compare(payload: Dict[str, Any]):
+def api_compare(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("diff_")
     try:
@@ -1060,7 +1100,7 @@ async def api_compare(payload: Dict[str, Any]):
 
 
 @app.post("/api/images/to-pdf")
-async def api_images_to_pdf(payload: Dict[str, Any]):
+def api_images_to_pdf(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("i2p_")
     try:
@@ -1093,7 +1133,7 @@ async def api_images_to_pdf(payload: Dict[str, Any]):
 
 
 @app.post("/api/markup/to-pdf")
-async def api_markup_to_pdf(payload: Dict[str, Any]):
+def api_markup_to_pdf(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("m2p_")
     try:
@@ -1114,18 +1154,25 @@ async def api_markup_to_pdf(payload: Dict[str, Any]):
 
 
 # ─── Universal Converter (Batch Any -> Any!) ─────────────────────────────────
+_SAFE_EXT_RE = re.compile(r"^[a-z0-9][a-z0-9.]{0,11}$")
+_SAFE_ARCHIVE_FMTS = {"zip", "tar", "tar.gz", "tgz", "tar.bz2", "tar.xz", "7z"}
+
+
 @app.post("/api/convert")
-async def api_convert(payload: Dict[str, Any]):
+def api_convert(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("conv_")
     try:
+        check_storage_quota()
         file_ids = payload.get("file_ids") or ([payload["file_id"]] if payload.get("file_id") else [])
         target_ext = (payload.get("target_ext") or "").strip().lower().lstrip(".")
         opts = payload.get("options") or {}
         if not file_ids:
             raise ValueError("No files specified.")
-        if not target_ext:
-            raise ValueError("Select a target format.")
+        if len(file_ids) > MAX_BATCH_FILES:
+            raise ValueError(f"Batch limit is {MAX_BATCH_FILES} files per request.")
+        if not target_ext or not _SAFE_EXT_RE.match(target_ext):
+            raise ValueError("Select a valid target format.")
 
         results = []
         total_src = 0
@@ -1169,14 +1216,19 @@ async def api_convert(payload: Dict[str, Any]):
 
 # ─── Pack Any Files into Archive ─────────────────────────────────────────────
 @app.post("/api/archive/pack")
-async def api_pack(payload: Dict[str, Any]):
+def api_pack(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("pack_")
     try:
+        check_storage_quota()
         ids = payload.get("file_ids") or []
         if not ids:
             raise ValueError("Select at least one file to archive.")
+        if len(ids) > MAX_BATCH_FILES:
+            raise ValueError(f"Archive limit is {MAX_BATCH_FILES} files per request.")
         fmt = (payload.get("format") or "zip").lower().lstrip(".")
+        if fmt not in _SAFE_ARCHIVE_FMTS:
+            raise ValueError(f"Unsupported archive format: .{fmt}")
         stage = work / "bundle"
         stage.mkdir()
         total_src = 0
@@ -1188,7 +1240,7 @@ async def api_pack(payload: Dict[str, Any]):
                 p_obj = Path(rec["name"])
                 dest = stage / f"{p_obj.stem}_{fid[:6]}{p_obj.suffix}"
             shutil.copy2(rec["path"], dest)
-        out_name = f"folio_archive.{fmt}"
+        out_name = f"archive.{fmt}"
         out_p = work / out_name
         detail = pack_directory_to_archive(stage, out_p, fmt)
         return _wrap_output(out_p, out_name, t0, f"archive→{fmt}", total_src, detail)
@@ -1200,14 +1252,17 @@ async def api_pack(payload: Dict[str, Any]):
 
 # ─── Multi-Step Workflow Pipeline ─────────────────────────────────────────────
 @app.post("/api/pipeline/run")
-async def api_pipeline_run(payload: Dict[str, Any]):
+def api_pipeline_run(payload: Dict[str, Any]):
     t0 = time.perf_counter()
     work = create_temp_work_dir("pipe_")
     try:
+        check_storage_quota()
         file_ids = payload.get("file_ids") or []
         steps = payload.get("steps") or []
         if not file_ids:
             raise ValueError("Upload at least one file to run the pipeline.")
+        if len(file_ids) > MAX_BATCH_FILES:
+            raise ValueError(f"Pipeline limit is {MAX_BATCH_FILES} files per request.")
         if not steps:
             raise ValueError("Add at least one step to the pipeline.")
 

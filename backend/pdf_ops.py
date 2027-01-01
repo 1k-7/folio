@@ -21,8 +21,21 @@ from typing import Any, Dict, List, Optional, Tuple
 import fitz  # PyMuPDF
 from PIL import Image, ImageChops, ImageOps
 
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
 from .config import CACHE_DIR, SUBPROCESS_TIMEOUT_SECONDS
-from .engines import detect_extension, find_libreoffice_bin, get_category
+from .engines import detect_extension, find_libreoffice_bin, get_category, get_tesseract_langs
+from .security import (
+    MAX_COMPARE_PAGES,
+    MAX_OCR_PAGES,
+    MAX_PDF_IMAGE_PAGES,
+    safe_subprocess_env,
+    sanitize_html_for_render,
+    sanitize_svg_bytes,
+    validate_safe_regex,
+    validate_tesseract_lang,
+    write_safe_lo_profile,
+)
 
 PAGE_SIZES_PT: Dict[str, Tuple[float, float]] = {
     "a3": (841.89, 1190.55),
@@ -140,7 +153,8 @@ def render_page_png(
         if ext == "svg":
             try:
                 import cairosvg
-                cairosvg.svg2png(url=str(file_path), write_to=str(cached), output_width=width)
+                svg_bytes = sanitize_svg_bytes(file_path.read_bytes())
+                cairosvg.svg2png(bytestring=svg_bytes, write_to=str(cached), output_width=width, unsafe=False)
                 return cached
             except Exception:
                 pass
@@ -390,6 +404,7 @@ def _gs_compress(
         return False
     cmd = [
         "gs",
+        "-dSAFER",
         "-sDEVICE=pdfwrite",
         "-dCompatibilityLevel=1.5",
         f"-dPDFSETTINGS={preset}",
@@ -418,8 +433,12 @@ def _gs_compress(
             "-dGrayImageFilter=/DCTEncode",
             f"-dJPEGQ={jpeg_quality}",
         ]
-    cmd += [f"-sOutputFile={dst}", str(src)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+    cmd += [f"-sOutputFile={dst}", "--", str(src)]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True,
+        timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        env=safe_subprocess_env(),
+    )
     return proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0
 
 
@@ -564,8 +583,12 @@ def repair_pdf(input_path: Path, output_path: Path, work_dir: Path, linearize: b
     repaired = False
     engine = "none"
     if shutil.which("qpdf"):
-        args = ["qpdf", "--linearize" if linearize else "--qdf", str(input_path), str(output_path)]
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+        args = ["qpdf", "--linearize" if linearize else "--qdf", "--", str(input_path), str(output_path)]
+        proc = subprocess.run(
+            args, capture_output=True, text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            env=safe_subprocess_env(),
+        )
         if output_path.exists() and output_path.stat().st_size > 0:
             repaired = True
             engine = "qpdf"
@@ -967,11 +990,11 @@ def redact_pdf(
             if pkey in REDACTION_PATTERNS:
                 compiled.append(re.compile(REDACTION_PATTERNS[pkey], re.IGNORECASE))
         if custom_regex and custom_regex.strip():
-            compiled.append(re.compile(custom_regex.strip(), re.IGNORECASE))
+            compiled.append(validate_safe_regex(custom_regex))
 
         if compiled:
             for pg in doc:
-                text = pg.get_text("text") or ""
+                text = (pg.get_text("text") or "")[:100_000]
                 matched_strings = set()
                 for rx in compiled:
                     for m in rx.finditer(text):
@@ -1433,29 +1456,36 @@ def ocr_pdf(
 ) -> Dict[str, Any]:
     if not shutil.which("tesseract"):
         raise RuntimeError("Tesseract OCR is not installed on this server.")
+    lang = validate_tesseract_lang(lang, get_tesseract_langs())
+    dpi = max(72, min(400, int(dpi)))
     ext = detect_extension(input_path.name)
     cat = get_category(ext)
+    env = safe_subprocess_env()
 
     if output_mode == "txt":
         texts: List[str] = []
         if cat == "image":
             proc = subprocess.run(
                 ["tesseract", str(input_path), "stdout", "-l", lang],
-                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS, env=env,
             )
             texts.append((proc.stdout or "").strip())
         else:
             doc = open_pdf(input_path, password)
-            for i, pg in enumerate(doc):
-                pix = pg.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, alpha=False)
-                img_p = work_dir / f"ocr_{i}.png"
-                pix.save(str(img_p))
-                proc = subprocess.run(
-                    ["tesseract", str(img_p), "stdout", "-l", lang],
-                    capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
-                )
-                texts.append(f"## Page {i + 1}\n\n{(proc.stdout or '').strip()}")
-            doc.close()
+            try:
+                if doc.page_count > MAX_OCR_PAGES:
+                    raise ValueError(f"OCR is limited to {MAX_OCR_PAGES} pages per job (document has {doc.page_count} pages). Split it first.")
+                for i, pg in enumerate(doc):
+                    pix = pg.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, alpha=False)
+                    img_p = work_dir / f"ocr_{i}.png"
+                    pix.save(str(img_p))
+                    proc = subprocess.run(
+                        ["tesseract", str(img_p), "stdout", "-l", lang],
+                        capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS, env=env,
+                    )
+                    texts.append(f"## Page {i + 1}\n\n{(proc.stdout or '').strip()}")
+            finally:
+                doc.close()
         full = "\n\n".join(texts)
         output_path.write_text(full, encoding="utf-8")
         return {"mode": "txt", "chars": len(full), "lang": lang}
@@ -1467,7 +1497,7 @@ def ocr_pdf(
         base = work_dir / "ocr_img"
         subprocess.run(
             ["tesseract", str(input_path), str(base), "-l", lang, "pdf"],
-            capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS, check=True,
+            capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS, check=True, env=env,
         )
         part = fitz.open(str(base.with_suffix(".pdf")))
         out.insert_pdf(part)
@@ -1476,6 +1506,8 @@ def ocr_pdf(
     else:
         doc = open_pdf(input_path, password)
         try:
+            if doc.page_count > MAX_OCR_PAGES:
+                raise ValueError(f"OCR is limited to {MAX_OCR_PAGES} pages per job (document has {doc.page_count} pages). Split it first.")
             for i, pg in enumerate(doc):
                 pix = pg.get_pixmap(dpi=dpi, alpha=False)
                 img_p = work_dir / f"pg_{i}.png"
@@ -1483,7 +1515,7 @@ def ocr_pdf(
                 base = work_dir / f"pg_ocr_{i}"
                 subprocess.run(
                     ["tesseract", str(img_p), str(base), "-l", lang, "pdf"],
-                    capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS, check=True,
+                    capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS, check=True, env=env,
                 )
                 part = fitz.open(str(base.with_suffix(".pdf")))
                 out.insert_pdf(part)
@@ -1536,10 +1568,12 @@ def pdf_to_images_zip(
     doc = open_pdf(input_path, password)
     try:
         idxs = parse_page_ranges(page_range, doc.page_count)
+        if len(idxs) > MAX_PDF_IMAGE_PAGES:
+            raise ValueError(f"Rendering is limited to {MAX_PDF_IMAGE_PAGES} pages per job (selected {len(idxs)}). Specify a page range.")
         fmt_l = fmt.lower().lstrip(".")
         if fmt_l == "jpeg":
             fmt_l = "jpg"
-        zoom = max(0.5, min(6.0, dpi / 72.0))
+        zoom = max(0.5, min(4.5, dpi / 72.0))
         mat = fitz.Matrix(zoom, zoom)
 
         if fmt_l in ("tiff", "tif") and len(idxs) > 1:
@@ -1681,6 +1715,8 @@ def compare_pdfs(
     out = fitz.open()
     try:
         max_pages = max(doc_a.page_count, doc_b.page_count)
+        if max_pages > MAX_COMPARE_PAGES:
+            raise ValueError(f"Comparison is limited to {MAX_COMPARE_PAGES} pages (max provided: {max_pages}).")
         changed_pages = 0
         text_a_all = []
         text_b_all = []
@@ -1773,7 +1809,8 @@ def images_to_pdf(
             ext = detect_extension(p.name)
             if ext == "svg":
                 import cairosvg
-                pdf_bytes = cairosvg.svg2pdf(url=str(p))
+                svg_bytes = sanitize_svg_bytes(p.read_bytes())
+                pdf_bytes = cairosvg.svg2pdf(bytestring=svg_bytes, unsafe=False)
                 sub = fitz.open(stream=pdf_bytes, filetype="pdf")
                 out.insert_pdf(sub)
                 sub.close()
@@ -1844,6 +1881,9 @@ def markup_to_pdf(
     else:
         html_doc = content if "<html" in content.lower() else f"<!doctype html><html><head><meta charset='utf-8'></head><body>{content}</body></html>"
 
+    # Strip scripts, embeds, event handlers, and all external/file URLs (blocks IMDS SSRF & LFI)
+    html_doc = sanitize_html_for_render(html_doc)
+
     html_file = work_dir / "input.html"
     html_file.write_text(html_doc, encoding="utf-8")
 
@@ -1851,9 +1891,16 @@ def markup_to_pdf(
     if lo:
         out_dir = work_dir / "lo_out"
         out_dir.mkdir(exist_ok=True)
+        lo_prof = work_dir / "lo_prof_html"
+        write_safe_lo_profile(lo_prof)
         subprocess.run(
-            [lo, "--headless", "--convert-to", "pdf", "--outdir", str(out_dir), str(html_file)],
+            [
+                lo, f"-env:UserInstallation=file://{lo_prof}",
+                "--headless", "--norestore", "--nolockcheck",
+                "--convert-to", "pdf", "--outdir", str(out_dir), str(html_file),
+            ],
             capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            env=safe_subprocess_env(),
         )
         produced = out_dir / "input.pdf"
         if produced.exists():
@@ -1877,7 +1924,7 @@ def markup_to_pdf(
         story.draw(dev)
         writer.end_page()
         pages += 1
-        if pages > 500:
+        if pages >= 200:
             break
     writer.close()
     return {"pages": pages, "engine": "pymupdf-story"}

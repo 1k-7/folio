@@ -23,7 +23,7 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 
 def sanitize_filename(name: str, fallback: str = "file") -> str:
     base = Path(name or fallback).name
-    base = _SAFE_NAME_RE.sub("_", base).strip(" ._")
+    base = _SAFE_NAME_RE.sub("_", base).strip(" ._-")
     if not base:
         base = fallback
     if len(base) > 160:
@@ -91,6 +91,7 @@ def inspect_file_metadata(path: Path, ext: str, category: str) -> Dict[str, Any]
     elif category == "image":
         try:
             from PIL import Image
+            Image.MAX_IMAGE_PIXELS = 40_000_000
             try:
                 import pillow_heif
                 pillow_heif.register_heif_opener()
@@ -148,13 +149,17 @@ def inspect_file_metadata(path: Path, ext: str, category: str) -> Dict[str, Any]
     elif category in ("audio", "video"):
         if shutil.which("ffprobe"):
             import subprocess
+            from .security import safe_subprocess_env
             try:
                 proc = subprocess.run(
                     [
-                        "ffprobe", "-v", "quiet", "-print_format", "json",
+                        "ffprobe", "-v", "quiet",
+                        "-protocol_whitelist", "file,pipe",
+                        "-print_format", "json",
                         "-show_format", "-show_streams", str(path),
                     ],
                     capture_output=True, text=True, timeout=6,
+                    env=safe_subprocess_env(),
                 )
                 if proc.returncode == 0:
                     data = json.loads(proc.stdout or "{}")
@@ -256,6 +261,7 @@ def list_records(kind: str = "output", limit: int = 50) -> List[Dict[str, Any]]:
 
 
 def delete_record(file_id: str) -> bool:
+    from .security import is_safe_subpath
     fid = _validate_id(file_id)
     deleted = False
     for k, root in (("upload", UPLOAD_DIR), ("output", OUTPUT_DIR)):
@@ -264,7 +270,7 @@ def delete_record(file_id: str) -> bool:
             try:
                 data = json.loads(mp.read_text(encoding="utf-8"))
                 p = Path(data.get("path", ""))
-                if p.exists():
+                if p.exists() and is_safe_subpath(root, p):
                     p.unlink(missing_ok=True)
             except Exception:
                 pass
@@ -272,7 +278,7 @@ def delete_record(file_id: str) -> bool:
             deleted = True
     # Remove cached renders
     cache_sub = CACHE_DIR / fid
-    if cache_sub.exists():
+    if cache_sub.exists() and is_safe_subpath(CACHE_DIR, cache_sub):
         shutil.rmtree(cache_sub, ignore_errors=True)
     return deleted
 
@@ -284,6 +290,7 @@ def create_temp_work_dir(prefix: str = "job_") -> Path:
 
 
 def cleanup_expired_files(ttl_seconds: int = FILE_TTL_SECONDS) -> int:
+    from .security import is_safe_subpath
     now = time.time()
     removed = 0
     for root in (UPLOAD_DIR, OUTPUT_DIR):
@@ -291,23 +298,25 @@ def cleanup_expired_files(ttl_seconds: int = FILE_TTL_SECONDS) -> int:
             try:
                 if now - mp.stat().st_mtime > ttl_seconds:
                     data = json.loads(mp.read_text(encoding="utf-8"))
-                    Path(data.get("path", "")).unlink(missing_ok=True)
+                    p = Path(data.get("path", ""))
+                    if p.exists() and is_safe_subpath(root, p):
+                        p.unlink(missing_ok=True)
                     mp.unlink(missing_ok=True)
                     removed += 1
                     cache_sub = CACHE_DIR / data.get("id", "_none_")
-                    if cache_sub.exists():
+                    if cache_sub.exists() and is_safe_subpath(CACHE_DIR, cache_sub):
                         shutil.rmtree(cache_sub, ignore_errors=True)
             except Exception:
                 continue
     for d in TMP_DIR.iterdir():
         try:
-            if d.is_dir() and now - d.stat().st_mtime > 1800:
+            if d.is_dir() and not d.is_symlink() and now - d.stat().st_mtime > 1800:
                 shutil.rmtree(d, ignore_errors=True)
         except Exception:
             continue
     for d in CACHE_DIR.iterdir():
         try:
-            if d.is_dir() and now - d.stat().st_mtime > ttl_seconds:
+            if d.is_dir() and not d.is_symlink() and now - d.stat().st_mtime > ttl_seconds:
                 shutil.rmtree(d, ignore_errors=True)
         except Exception:
             continue

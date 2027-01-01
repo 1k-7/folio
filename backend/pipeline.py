@@ -36,10 +36,15 @@ def execute_pipeline(
 ) -> tuple[Path, str, List[Dict[str, Any]]]:
     if not steps:
         raise ValueError("Pipeline must have at least one step.")
+    from .security import MAX_PIPELINE_STEPS
+    from .storage import sanitize_filename
+    if len(steps) > MAX_PIPELINE_STEPS:
+        raise ValueError(f"Pipeline cannot exceed {MAX_PIPELINE_STEPS} steps.")
 
-    current_path = work_dir / f"step_0_{original_name}"
+    safe_name = sanitize_filename(original_name, fallback="document.pdf")
+    current_path = work_dir / f"step_0_{safe_name}"
     shutil.copy2(input_path, current_path)
-    stem = Path(original_name).stem
+    stem = Path(safe_name).stem
     logs: List[Dict[str, Any]] = []
 
     for idx, step in enumerate(steps, 1):

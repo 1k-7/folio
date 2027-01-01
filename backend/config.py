@@ -38,5 +38,10 @@ MAX_CONCURRENT_JOBS_GLOBAL = int(os.getenv("FOLIO_MAX_CONCURRENT_JOBS_GLOBAL", "
 # Privacy: disable global shared /api/files listing on public (no-auth) instances
 PUBLIC_HISTORY = os.getenv("FOLIO_PUBLIC_HISTORY", "true" if ENABLE_AUTH else "false").lower() in ("1", "true", "yes")
 
+# Storage & archive safety caps (protects VPS disk & memory)
+MAX_TOTAL_STORAGE_MB = int(os.getenv("FOLIO_MAX_TOTAL_STORAGE_MB", "4096"))  # 4 GB total temp storage cap
+MAX_ARCHIVE_FILES = int(os.getenv("FOLIO_MAX_ARCHIVE_FILES", "1000"))
+MAX_ARCHIVE_UNCOMPRESSED_MB = int(os.getenv("FOLIO_MAX_ARCHIVE_UNCOMPRESSED_MB", "500"))
+
 for _d in (STORAGE_ROOT, UPLOAD_DIR, OUTPUT_DIR, CACHE_DIR, TMP_DIR):
     _d.mkdir(parents=True, exist_ok=True)

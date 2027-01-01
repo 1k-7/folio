@@ -133,7 +133,7 @@ FORMAT_CATEGORIES: Dict[str, str] = {
     "org": "document", "adoc": "document", "asciidoc": "document", "mediawiki": "document",
     "textile": "document", "docbook": "document", "ipynb": "document", "typ": "document",
     "opml": "document", "man": "document", "bib": "document", "bibtex": "document",
-    "wps": "document", "sxw": "document", "xml": "document", "fodt": "document",
+    "wps": "document", "sxw": "document", "fodt": "document",
     # Ebooks & Comics
     "epub": "ebook", "fb2": "ebook", "mobi": "ebook", "azw3": "ebook",
     "cbz": "ebook", "xps": "ebook", "oxps": "ebook",
@@ -142,7 +142,7 @@ FORMAT_CATEGORIES: Dict[str, str] = {
     "ods": "spreadsheet", "fods": "spreadsheet",
     "csv": "data", "tsv": "data", "json": "data", "jsonl": "data",
     "ndjson": "data", "yaml": "data", "yml": "data", "toml": "data",
-    "ini": "data", "sql": "data",
+    "ini": "data", "sql": "data", "xml": "data",
     # Presentations
     "pptx": "presentation", "ppsx": "presentation", "ppt": "presentation",
     "odp": "presentation", "fodp": "presentation",

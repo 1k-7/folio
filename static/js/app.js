@@ -85,6 +85,10 @@ const state = {
   dirCat: "all",
   dirQuery: "",
 
+  // Format explorer (home)
+  fmtCat: "all",
+  fmtQuery: "",
+
   // Workflows
   workflows: loadWorkflows(),
   activeWf: 0,
@@ -135,8 +139,13 @@ async function init() {
     if (foot) {
       foot.textContent = `${state.caps.total_extensions}+ formats · ${Math.round(state.caps.file_ttl_seconds / 60)} min auto-delete${rl?.enabled ? ` · ${rl.jobs_per_min} jobs/min limit` : ""}`;
     }
+    const fmtTitle = document.getElementById("fmt-title");
+    if (fmtTitle && state.caps.total_extensions) {
+      fmtTitle.textContent = `${state.caps.total_extensions} supported formats`;
+    }
     const engBtn = document.getElementById("engines-link");
     if (engBtn) engBtn.textContent = `${ready}/${engines.length} engines`;
+    renderFormatBrowser();
     await refreshHistory();
   } catch (err) {
     toast("Backend unavailable: " + err.message, "error");
@@ -239,6 +248,8 @@ function bindEvents() {
 
   // Search / History / Engines / Preview
   document.getElementById("tools-search").oninput = (e) => { state.dirQuery = e.target.value; renderToolsView(); };
+  const fmtSearch = document.getElementById("fmt-search");
+  if (fmtSearch) fmtSearch.oninput = (e) => { state.fmtQuery = e.target.value; renderFormatBrowser(); };
   document.getElementById("history-btn").onclick = () => toggleHistory(true);
   document.getElementById("close-history").onclick = () => toggleHistory(false);
   document.getElementById("backdrop").onclick = () => toggleHistory(false);
@@ -352,7 +363,98 @@ function triggerDl(url, name) {
   document.body.appendChild(a); a.click(); a.remove();
 }
 
-// ─── 1. CONVERTIO-STYLE HOME QUEUE ────────────────────────────────────────────
+// ─── 1. CONVERTIO-STYLE HOME QUEUE & FORMAT EXPLORER ──────────────────────────
+const FMT_GROUPS = [
+  { id: "all", label: "All" },
+  { id: "documents", label: "Documents", cats: ["pdf", "document", "text"] },
+  { id: "ebooks", label: "Ebooks & Comics", cats: ["ebook"] },
+  { id: "images", label: "Images & Icons", cats: ["image"] },
+  { id: "audio", label: "Audio", cats: ["audio"] },
+  { id: "video", label: "Video", cats: ["video"] },
+  { id: "data", label: "Data & Slides", cats: ["spreadsheet", "data", "presentation"] },
+  { id: "fonts", label: "Fonts & Subs", cats: ["font", "subtitle"] },
+  { id: "archive", label: "Archives", cats: ["archive"] },
+];
+
+const FMT_CARDS = [
+  { id: "documents", label: "PDF & Documents", cats: ["pdf", "document"] },
+  { id: "text", label: "Code & Plain Text", cats: ["text"] },
+  { id: "ebook", label: "Ebooks & Comics", cats: ["ebook"] },
+  { id: "image", label: "Images & Icons", cats: ["image"] },
+  { id: "audio", label: "Audio", cats: ["audio"] },
+  { id: "video", label: "Video", cats: ["video"] },
+  { id: "spreadsheet", label: "Spreadsheets", cats: ["spreadsheet"] },
+  { id: "data", label: "Structured Data", cats: ["data"] },
+  { id: "presentation", label: "Presentations", cats: ["presentation"] },
+  { id: "subtitle", label: "Subtitles", cats: ["subtitle"] },
+  { id: "font", label: "Fonts", cats: ["font"] },
+  { id: "archive", label: "Archives", cats: ["archive"] },
+];
+
+function renderFormatBrowser() {
+  const tabsEl = document.getElementById("fmt-tabs");
+  const gridEl = document.getElementById("fmt-grid");
+  if (!tabsEl || !gridEl || !state.caps?.supported_input_formats) return;
+
+  tabsEl.innerHTML = FMT_GROUPS.map((g) =>
+    `<button type="button" class="tab ${state.fmtCat === g.id ? "active" : ""}" data-fg="${g.id}">${escapeHtml(g.label)}</button>`
+  ).join("");
+  tabsEl.querySelectorAll("[data-fg]").forEach((b) => {
+    b.onclick = () => { state.fmtCat = b.dataset.fg; renderFormatBrowser(); };
+  });
+
+  const q = state.fmtQuery.trim().toLowerCase().replace(/^\./, "");
+  const grp = FMT_GROUPS.find((g) => g.id === state.fmtCat);
+  const allowedCats = grp?.cats || null;
+  const srcMap = state.caps.supported_input_formats;
+
+  const cards = [];
+  FMT_CARDS.forEach((card) => {
+    if (allowedCats && !card.cats.some((c) => allowedCats.includes(c))) return;
+    const exts = [...new Set(card.cats.flatMap((c) => srcMap[c] || []))].sort();
+    if (!exts.length) return;
+    const titleMatch = q && card.label.toLowerCase().includes(q);
+    const matching = q ? exts.filter((e) => e.toLowerCase().includes(q) || titleMatch) : exts;
+    if (q && !matching.length) return;
+    cards.push(`
+      <div class="fmt-card">
+        <div class="fmt-card-head">
+          <strong>${escapeHtml(card.label)}</strong>
+          <span class="fmt-count">${matching.length}</span>
+        </div>
+        <div class="fmt-chips">
+          ${matching.map((ext) => `<span class="fmt-chip ${q && ext.toLowerCase().includes(q) ? "hit" : ""}">${escapeHtml(ext)}</span>`).join("")}
+        </div>
+      </div>`);
+  });
+
+  gridEl.innerHTML = cards.join("") || `<div class="hint">No formats match “${escapeHtml(state.fmtQuery)}”.</div>`;
+}
+
+function renderGroupedTargetOptions(targets, selectedExt) {
+  const groups = new Map();
+  targets.forEach((t) => {
+    const g = t.group || "Other";
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(t);
+  });
+  if (groups.size <= 1) {
+    return targets.map((t) => {
+      const txt = t.label ? `${t.ext.toUpperCase()} — ${t.label.replace(new RegExp(`^${t.ext}\\s*`, "i"), "").replace(/^[()—–-]+|[()—–-]+$/g, "").trim()}` : t.ext.toUpperCase();
+      return `<option value="${escapeHtml(t.ext)}" ${selectedExt === t.ext ? "selected" : ""}>${escapeHtml(txt || t.ext.toUpperCase())}</option>`;
+    }).join("");
+  }
+  return [...groups.entries()].map(([gName, items]) =>
+    `<optgroup label="${escapeHtml(gName)}">` +
+    items.map((t) => {
+      const clean = (t.label || "").replace(new RegExp(`^${t.ext}\\s*`, "i"), "").replace(/^\((.*)\)$/, "$1").trim();
+      const disp = clean ? `${t.ext.toUpperCase()} (${clean})` : t.ext.toUpperCase();
+      return `<option value="${escapeHtml(t.ext)}" ${selectedExt === t.ext ? "selected" : ""}>${escapeHtml(disp)}</option>`;
+    }).join("") +
+    `</optgroup>`
+  ).join("");
+}
+
 function renderHomeTools() {
   const el = document.getElementById("home-tools-list");
   if (!el) return;
@@ -400,7 +502,7 @@ function renderConvertView() {
   const list = document.getElementById("conv-rows");
   list.innerHTML = state.files.map((f) => {
     const q = state.queueMap[f.id] || { target: (f.targets || [])[0]?.ext || "pdf", status: "ready" };
-    const targets = f.targets || [{ ext: "zip", label: "ZIP" }];
+    const targets = f.targets || [{ ext: "zip", label: "ZIP", group: "Archives" }];
     let statusHtml = `<span class="q-status ready">READY</span>`;
     if (q.status === "busy") statusHtml = `<span class="q-status busy">CONVERTING…</span>`;
     else if (q.status === "done" && q.result) {
@@ -420,7 +522,7 @@ function renderConvertView() {
       <div class="q-to">
         <span>to</span>
         <select class="select select-sm" data-tgt="${f.id}" ${q.status === "busy" ? "disabled" : ""}>
-          ${targets.map((t) => `<option value="${t.ext}" ${q.target === t.ext ? "selected" : ""}>${t.ext.toUpperCase()}</option>`).join("")}
+          ${renderGroupedTargetOptions(targets, q.target)}
         </select>
       </div>
       <div>${statusHtml}</div>
@@ -480,7 +582,7 @@ async function runConvertQueue() {
       renderConvertView();
     }
   } finally {
-    btn.disabled = false; btn.textContent = "Convert";
+    btn.disabled = false; btn.textContent = "Convert →";
   }
 }
 
