@@ -60,18 +60,43 @@ def _run_libreoffice(src: Path, target_ext: str, work_dir: Path) -> Path:
     raise RuntimeError(f"LibreOffice conversion to .{target_ext} failed: {(proc.stderr or proc.stdout)[:240]}")
 
 
+_PANDOC_FMT_MAP = {
+    "md": "gfm", "markdown": "gfm", "adoc": "asciidoc", "asciidoc": "asciidoc",
+    "tex": "latex", "latex": "latex", "typ": "typst", "bib": "bibtex",
+    "bibtex": "bibtex", "txt": "plain", "htm": "html", "html": "html",
+    "rst": "rst", "org": "org", "mediawiki": "mediawiki", "textile": "textile",
+    "docbook": "docbook", "ipynb": "ipynb", "man": "man", "opml": "opml",
+    "epub": "epub", "fb2": "fb2", "docx": "docx", "odt": "odt",
+    "rtf": "rtf", "pptx": "pptx",
+}
+
+
 def _run_pandoc(src: Path, dst: Path, from_fmt: Optional[str] = None, to_fmt: Optional[str] = None) -> bool:
     if not shutil.which("pandoc"):
         return False
+    s_ext = detect_extension(src.name)
+    t_ext = detect_extension(dst.name)
+    in_f = from_fmt or _PANDOC_FMT_MAP.get(s_ext)
+    out_f = to_fmt or _PANDOC_FMT_MAP.get(t_ext)
+    # Note: gfm is preferred for reading md; for writing, pandoc supports gfm cleanly too
     cmd = ["pandoc", str(src), "-o", str(dst)]
-    if from_fmt:
-        cmd.extend(["-f", from_fmt])
-    if to_fmt:
-        cmd.extend(["-t", to_fmt])
-    if dst.suffix.lower() in (".html", ".htm", ".epub"):
+    if in_f:
+        cmd.extend(["-f", in_f])
+    if out_f:
+        cmd.extend(["-t", out_f])
+    if t_ext in ("html", "htm", "epub", "fb2", "man"):
         cmd.append("--standalone")
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
-    return proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+    if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+        return True
+    # Retry without explicit format flags if alias failed
+    if in_f or out_f:
+        cmd2 = ["pandoc", str(src), "-o", str(dst)]
+        if t_ext in ("html", "htm", "epub"):
+            cmd2.append("--standalone")
+        proc2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+        return proc2.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+    return False
 
 
 def convert_file_to_pdf(src: Path, dst: Path, work_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -94,15 +119,15 @@ def convert_file_to_pdf(src: Path, dst: Path, work_dir: Optional[Path] = None) -
 
         if ext in ("md", "markdown"):
             from .pdf_ops import markup_to_pdf
-            txt = src.read_text(encoding="utf-8", errors="replace")
+            txt = src.read_text(encoding="utf-8-sig", errors="replace")
             return markup_to_pdf(txt, dst, work_dir, source_type="markdown")
 
         if ext in ("html", "htm"):
             from .pdf_ops import markup_to_pdf
-            txt = src.read_text(encoding="utf-8", errors="replace")
+            txt = src.read_text(encoding="utf-8-sig", errors="replace")
             return markup_to_pdf(txt, dst, work_dir, source_type="html")
 
-        if ext in ("csv", "tsv", "json", "jsonl", "yaml", "yml"):
+        if ext in ("csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "toml", "ini"):
             df = _load_dataframe(src, ext)
             html = _dataframe_to_styled_html(df, title=src.stem)
             # Use fast PyMuPDF Story for tabular data PDFs to avoid LibreOffice hangs on large files
@@ -147,8 +172,8 @@ def convert_file_to_pdf(src: Path, dst: Path, work_dir: Optional[Path] = None) -
 
         # Try LibreOffice for Office / OpenDocument / RTF / Presentations / Spreadsheets
         if find_libreoffice_bin() and ext in (
-            "docx", "doc", "odt", "rtf", "xlsx", "xls", "ods",
-            "pptx", "ppt", "odp", "wps", "sxw",
+            "docx", "doc", "odt", "fodt", "rtf", "xlsx", "xlsm", "xls", "ods", "fods",
+            "pptx", "ppsx", "ppt", "odp", "fodp", "wps", "sxw",
         ):
             pdf_out = _run_libreoffice(src, "pdf", work_dir)
             shutil.copy2(pdf_out, dst)
@@ -277,28 +302,37 @@ def _load_dataframe(src: Path, ext: str):
             return pd.read_csv(src, sep="\t", encoding="utf-8-sig")
         except UnicodeDecodeError:
             return pd.read_csv(src, sep="\t", encoding="latin-1")
-    if ext == "xlsx":
+    if ext in ("xlsx", "xlsm"):
         return pd.read_excel(src)
     if ext == "xls":
         return pd.read_excel(src, engine="xlrd")
-    if ext == "ods":
+    if ext in ("ods", "fods"):
         return pd.read_excel(src, engine="odf")
     if ext == "json":
         text = src.read_text(encoding="utf-8-sig", errors="replace").strip()
         try:
             raw = json.loads(text)
         except json.JSONDecodeError:
-            # Handle newline-delimited JSON saved with .json extension
             rows = [json.loads(ln) for ln in text.splitlines() if ln.strip()]
             raw = rows
         return _normalize_any_to_df(raw)
-    if ext == "jsonl":
+    if ext in ("jsonl", "ndjson"):
         rows = [json.loads(ln) for ln in src.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
         return _normalize_any_to_df(rows)
     if ext in ("yaml", "yml"):
         import yaml
         raw = yaml.safe_load(src.read_text(encoding="utf-8-sig", errors="replace"))
         return _normalize_any_to_df(raw)
+    if ext == "toml":
+        import tomllib
+        raw = tomllib.loads(src.read_text(encoding="utf-8-sig", errors="replace"))
+        return _normalize_any_to_df(raw)
+    if ext == "ini":
+        import configparser
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read_string(src.read_text(encoding="utf-8-sig", errors="replace"))
+        rows = [{"section": sec, "key": k, "value": v} for sec in cp.sections() for k, v in cp.items(sec)]
+        return pd.DataFrame(rows or [{"section": "", "key": "", "value": ""}])
     if ext == "xml":
         return pd.read_xml(src)
     raise ValueError(f"Cannot parse .{ext} as structured tabular data.")
@@ -434,17 +468,45 @@ def _save_pil_image(
         sizes = [(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
         im.save(dst, format="ICO", sizes=[s for s in sizes if s[0] <= max(im.width, 256)])
         return {"engine": "pillow", "width": im.width, "height": im.height}
+    elif t_ext == "icns":
+        im = im.convert("RGBA")
+        im.save(dst, format="ICNS")
+        return {"engine": "pillow", "width": im.width, "height": im.height}
     elif t_ext == "pdf":
         rgb = im.convert("RGB")
         rgb.save(dst, format="PDF", resolution=150.0)
+        return {"engine": "pillow", "width": im.width, "height": im.height}
+    elif t_ext == "xbm":
+        im.convert("1").save(dst, format="XBM")
+        return {"engine": "pillow", "width": im.width, "height": im.height}
+    elif t_ext == "pbm":
+        im.convert("1").save(dst, format="PPM")
+        return {"engine": "pillow", "width": im.width, "height": im.height}
+    elif t_ext == "pgm":
+        im.convert("L").save(dst, format="PPM")
+        return {"engine": "pillow", "width": im.width, "height": im.height}
+    elif t_ext in ("ppm", "pnm"):
+        im.convert("RGB").save(dst, format="PPM")
+        return {"engine": "pillow", "width": im.width, "height": im.height}
+    elif t_ext == "pcx":
+        im.convert("RGB").save(dst, format="PCX")
+        return {"engine": "pillow", "width": im.width, "height": im.height}
+    elif t_ext == "apng":
+        im.save(dst, format="PNG", save_all=True)
         return {"engine": "pillow", "width": im.width, "height": im.height}
 
     fmt_map = {
         "jpg": "JPEG", "png": "PNG", "webp": "WEBP", "avif": "AVIF",
         "heic": "HEIF", "heif": "HEIF", "gif": "GIF", "tiff": "TIFF",
-        "tif": "TIFF", "bmp": "BMP", "tga": "TGA", "ppm": "PPM", "jp2": "JPEG2000",
+        "tif": "TIFF", "bmp": "BMP", "tga": "TGA", "jp2": "JPEG2000",
+        "j2k": "JPEG2000", "dds": "DDS", "sgi": "SGI",
     }
-    pil_fmt = fmt_map.get(t_ext, t_ext.upper())
+    if t_ext not in fmt_map:
+        # Let ImageMagick handle specialized formats (CUR, HDR, PSD, WBMP, XPM, EPS, PS, etc.)
+        raise ValueError(f"Delegate .{t_ext} to ImageMagick")
+    pil_fmt = fmt_map[t_ext]
+    if pil_fmt == "JPEG2000" and im.mode not in ("RGB", "RGBA", "L"):
+        im = im.convert("RGB")
     kwargs: Dict[str, Any] = {}
     if pil_fmt in ("JPEG", "WEBP", "AVIF", "HEIF"):
         kwargs["quality"] = max(1, min(100, int(quality)))
@@ -456,6 +518,29 @@ def _save_pil_image(
     return {"engine": "pillow", "width": im.width, "height": im.height}
 
 
+def _convert_font(src: Path, dst: Path, target_ext: str) -> Dict[str, Any]:
+    """Convert TTF / OTF / WOFF / WOFF2 using fontTools + brotli."""
+    from fontTools.ttLib import TTFont
+
+    t_ext = target_ext.lower().lstrip(".")
+    font = TTFont(str(src))
+    if t_ext == "woff2":
+        font.flavor = "woff2"
+    elif t_ext == "woff":
+        font.flavor = "woff"
+    elif t_ext in ("ttf", "otf"):
+        font.flavor = None
+        if t_ext == "ttf" and "CFF " in font:
+            raise ValueError("Direct CFF (OTF) outline conversion to TTF is not supported; convert to WOFF2/WOFF instead.")
+        if t_ext == "otf" and "glyf" in font:
+            raise ValueError("Direct TrueType (TTF) outline conversion to OTF is not supported; convert to WOFF2/WOFF instead.")
+    else:
+        raise ValueError(f"Unsupported font target: .{t_ext}")
+    font.save(str(dst))
+    font.close()
+    return {"engine": "fonttools", "format": t_ext}
+
+
 def _convert_media(
     src: Path,
     dst: Path,
@@ -465,6 +550,8 @@ def _convert_media(
     if not shutil.which("ffmpeg"):
         raise RuntimeError("FFmpeg is not installed on this server.")
     t_ext = target_ext.lower().lstrip(".")
+    # ALAC lives inside an .m4a container
+    actual_dst = dst.with_suffix(".m4a") if t_ext == "alac" else dst
     cmd = ["ffmpeg", "-y", "-i", str(src)]
 
     # Optional trim
@@ -473,15 +560,28 @@ def _convert_media(
     if options.get("end_time"):
         cmd.extend(["-to", str(options["end_time"])])
 
-    if t_ext == "png":
-        cmd.extend(["-frames:v", "1", "-q:v", "2", str(dst)])
+    audio_targets = (
+        "mp3", "wav", "flac", "m4a", "aac", "alac", "ogg", "opus",
+        "wma", "aiff", "ac3", "eac3", "mp2", "au", "caf", "mka", "voc",
+    )
+
+    if t_ext in ("png", "jpg"):
+        cmd.extend(["-frames:v", "1", "-q:v", "2", str(actual_dst)])
     elif t_ext == "gif":
         fps = int(options.get("fps", 12))
         width = int(options.get("max_width") or 480)
         vf = f"fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
-        cmd.extend(["-vf", vf, "-loop", "0", str(dst)])
-    elif t_ext in ("mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "aiff", "ac3"):
-        cmd.append("-vn")  # strip video if extracting audio
+        cmd.extend(["-vf", vf, "-loop", "0", str(actual_dst)])
+    elif t_ext == "webp":
+        fps = int(options.get("fps", 12))
+        width = int(options.get("max_width") or 480)
+        cmd.extend(["-vf", f"fps={fps},scale={width}:-1:flags=lanczos", "-c:v", "libwebp_anim", "-loop", "0", "-q:v", "70", "-an", str(actual_dst)])
+    elif t_ext == "apng":
+        fps = int(options.get("fps", 10))
+        width = int(options.get("max_width") or 480)
+        cmd.extend(["-vf", f"fps={fps},scale={width}:-1:flags=lanczos", "-f", "apng", "-plays", "0", "-an", str(actual_dst)])
+    elif t_ext in audio_targets:
+        cmd.append("-vn")
         br = str(options.get("audio_bitrate", "192k"))
         sr = options.get("sample_rate")
         if sr:
@@ -490,28 +590,58 @@ def _convert_media(
             cmd.extend(["-codec:a", "libmp3lame", "-b:a", br])
         elif t_ext in ("m4a", "aac"):
             cmd.extend(["-codec:a", "aac", "-b:a", br])
+        elif t_ext == "alac":
+            cmd.extend(["-codec:a", "alac"])
         elif t_ext == "ogg":
             cmd.extend(["-codec:a", "libvorbis", "-b:a", br])
         elif t_ext == "opus":
             cmd.extend(["-codec:a", "libopus", "-b:a", br])
         elif t_ext == "flac":
             cmd.extend(["-codec:a", "flac"])
-        cmd.append(str(dst))
+        elif t_ext == "wma":
+            cmd.extend(["-codec:a", "wmav2", "-b:a", br])
+        elif t_ext == "ac3":
+            cmd.extend(["-codec:a", "ac3", "-b:a", br])
+        elif t_ext == "eac3":
+            cmd.extend(["-codec:a", "eac3", "-b:a", br])
+        elif t_ext == "mp2":
+            cmd.extend(["-codec:a", "mp2", "-b:a", br])
+        elif t_ext == "mka":
+            cmd.extend(["-codec:a", "libopus", "-b:a", br])
+        cmd.append(str(actual_dst))
     else:
-        # Video transcode
         crf = str(options.get("crf", 24))
         scale_w = options.get("max_width")
         if scale_w:
             cmd.extend(["-vf", f"scale={int(scale_w)}:-2"])
-        if t_ext == "mp4":
+        if t_ext in ("mp4", "m4v"):
             cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", crf, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
         elif t_ext == "webm":
             cmd.extend(["-c:v", "libvpx-vp9", "-crf", str(min(40, int(crf) + 6)), "-b:v", "0", "-c:a", "libopus"])
-        cmd.append(str(dst))
+        elif t_ext == "ogv":
+            cmd.extend(["-c:v", "libtheora", "-q:v", "6", "-c:a", "libvorbis", "-q:a", "4"])
+        elif t_ext == "wmv":
+            cmd.extend(["-c:v", "wmv2", "-q:v", "5", "-c:a", "wmav2", "-b:a", "128k"])
+        elif t_ext == "mpg":
+            cmd.extend(["-c:v", "mpeg2video", "-q:v", "5", "-c:a", "mp2", "-b:a", "192k"])
+        elif t_ext == "3gp":
+            cmd.extend(["-c:v", "mpeg4", "-q:v", "6", "-c:a", "aac", "-ar", "44100", "-ac", "1", "-b:a", "64k"])
+        elif t_ext == "flv":
+            cmd.extend(["-c:v", "flv", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"])
+        elif t_ext == "ts":
+            cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", crf, "-c:a", "aac", "-f", "mpegts"])
+        elif t_ext == "vob":
+            cmd.extend(["-target", "ntsc-dvd"])
+        elif t_ext == "mxf":
+            # Broadcast MXF muxer requires 48 kHz PCM audio and standard frame rate
+            cmd.extend(["-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-r", "25", "-q:v", "4", "-c:a", "pcm_s16le", "-ar", "48000"])
+        cmd.append(str(actual_dst))
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
-    if proc.returncode != 0 or not dst.exists():
+    if proc.returncode != 0 or not actual_dst.exists():
         raise RuntimeError(f"FFmpeg conversion failed: {(proc.stderr or '')[-260:]}")
+    if actual_dst != dst:
+        shutil.move(str(actual_dst), str(dst))
     return {"engine": "ffmpeg"}
 
 
@@ -527,12 +657,21 @@ def _extract_archive_to_dir(src: Path, extract_dir: Path) -> int:
                     continue
                 zf.extract(member, extract_dir)
     elif ext in ("tar", "gz", "tgz", "tar.gz", "bz2", "tbz2", "tar.bz2", "xz", "txz", "tar.xz"):
-        with tarfile.open(src, "r:*") as tf:
-            for member in tf.getmembers():
-                target = (extract_dir / member.name).resolve()
-                if not str(target).startswith(str(extract_dir.resolve())):
-                    continue
-                tf.extract(member, extract_dir)
+        try:
+            with tarfile.open(src, "r:*") as tf:
+                for member in tf.getmembers():
+                    target = (extract_dir / member.name).resolve()
+                    if not str(target).startswith(str(extract_dir.resolve())):
+                        continue
+                    tf.extract(member, extract_dir)
+        except tarfile.ReadError:
+            import bz2, gzip, lzma
+            out_file = extract_dir / (src.stem or "output")
+            opener = {"gz": gzip.open, "bz2": bz2.open, "xz": lzma.open}.get(ext)
+            if not opener:
+                raise
+            with opener(src, "rb") as fin, open(out_file, "wb") as fout:
+                shutil.copyfileobj(fin, fout)
     elif ext == "7z":
         try:
             import py7zr
@@ -657,7 +796,13 @@ def convert_universal(
             info = pdf_to_images_zip(src, dst, fmt=t_ext, dpi=dpi, quality=quality)
             return dst, dst.name, info
 
-        if t_ext in ("txt", "md", "html", "epub", "odt", "rtf"):
+        if t_ext == "cbz":
+            from .pdf_ops import pdf_to_images_zip
+            dst = work_dir / f"{stem}.cbz"
+            info = pdf_to_images_zip(src, dst, fmt="png", dpi=int(opts.get("dpi", 150)))
+            return dst, dst.name, info
+
+        if t_ext in ("txt", "md", "html", "epub", "fb2", "odt", "rtf", "rst", "tex", "adoc", "org", "typ", "pptx"):
             from .pdf_ops import pdf_to_markdown
             if t_ext == "txt":
                 with fitz.open(str(src)) as d:
@@ -728,13 +873,53 @@ def convert_universal(
 
     # 6. Audio & Video (FFmpeg)
     if src_cat in ("audio", "video"):
-        dst = work_dir / f"{stem}.{t_ext}"
+        out_name = f"{stem}_alac.m4a" if t_ext == "alac" else f"{stem}.{t_ext}"
+        dst = work_dir / out_name
         info = _convert_media(src, dst, t_ext, opts)
+        return dst, out_name, info
+
+    # 6b. Webfonts (fontTools + brotli)
+    if src_cat == "font":
+        dst = work_dir / f"{stem}.{t_ext}"
+        info = _convert_font(src, dst, t_ext)
         return dst, dst.name, info
+
+    # 6c. Subtitles (SRT / VTT / ASS / SSA / LRC / SBV / SUB / TXT)
+    if src_cat == "subtitle":
+        dst = work_dir / f"{stem}.{t_ext}"
+        if t_ext in ("srt", "vtt", "ass", "ssa", "lrc") and shutil.which("ffmpeg"):
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-i", str(src), str(dst)],
+                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            )
+            if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                return dst, dst.name, {"engine": "ffmpeg"}
+        raw = src.read_text(encoding="utf-8-sig", errors="replace")
+        import re as _re
+        if t_ext == "vtt":
+            body = _re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", raw)
+            if not body.lstrip().startswith("WEBVTT"):
+                body = "WEBVTT\n\n" + body
+            dst.write_text(body, encoding="utf-8")
+        elif t_ext == "srt":
+            lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("WEBVTT")]
+            body = _re.sub(r"(\d{2}:\d{2}:\d{2})\.(\d{3})", r"\1,\2", "\n".join(lines))
+            dst.write_text(body, encoding="utf-8")
+        elif t_ext == "txt":
+            cleaned = [
+                ln.strip() for ln in raw.splitlines()
+                if ln.strip() and not ln.strip().isdigit()
+                and "-->" not in ln
+                and not ln.strip().startswith(("WEBVTT", "[", "Dialogue:", "Format:", "Style:", "ScriptType:"))
+            ]
+            dst.write_text("\n".join(cleaned) + "\n", encoding="utf-8")
+        else:
+            raise RuntimeError(f"Subtitle conversion from .{src_ext} to .{t_ext} failed.")
+        return dst, dst.name, {"engine": "subtitle"}
 
     # 7. Spreadsheets & Structured Data <-> Spreadsheets / Data / Docs
     if src_cat in ("spreadsheet", "data"):
-        if t_ext in ("csv", "tsv", "json", "jsonl", "yaml", "yml", "xml", "xlsx", "ods", "html", "md", "sql", "txt"):
+        if t_ext in ("csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "ini", "xml", "xlsx", "ods", "html", "md", "sql", "txt"):
             df = _load_dataframe(src, src_ext)
             dst = work_dir / f"{stem}.{t_ext}"
             if t_ext == "csv":
@@ -749,6 +934,21 @@ def convert_universal(
                 import yaml
                 clean_rows = json.loads(df.to_json(orient="records", force_ascii=False))
                 dst.write_text(yaml.safe_dump(clean_rows, sort_keys=False, allow_unicode=True), encoding="utf-8")
+            elif t_ext == "toml":
+                import tomli_w
+                clean_rows = json.loads(df.to_json(orient="records", force_ascii=False))
+                dst.write_bytes(tomli_w.dumps({"records": clean_rows}).encode("utf-8"))
+            elif t_ext == "ini":
+                import configparser
+                cp = configparser.ConfigParser(interpolation=None)
+                clean_rows = json.loads(df.to_json(orient="records", force_ascii=False))
+                for idx, row in enumerate(clean_rows[:2000], 1):
+                    sec = f"record_{idx}"
+                    cp.add_section(sec)
+                    for k, v in row.items():
+                        cp.set(sec, str(k), "" if v is None else str(v).replace("\n", " "))
+                with open(dst, "w", encoding="utf-8") as fh:
+                    cp.write(fh)
             elif t_ext == "xml":
                 xml_df = _sanitize_df_for_excel(df)
                 xml_df.columns = [_sanitize_col_xml(c, i) for i, c in enumerate(xml_df.columns)]
@@ -770,14 +970,21 @@ def convert_universal(
             out = _run_libreoffice(src, t_ext, work_dir)
             return out, f"{stem}.{t_ext}", {"engine": "libreoffice"}
 
-    # 8. Presentations -> Images / PPTX / ODP / TXT
+    # 8. Presentations -> Images / CBZ / PPTX / ODP / TXT
     if src_cat == "presentation":
-        if t_ext in ("png", "jpg", "jpeg"):
+        if t_ext in ("png", "jpg", "jpeg", "webp"):
             tmp_pdf = work_dir / f"{stem}_slides.pdf"
             convert_file_to_pdf(src, tmp_pdf, work_dir)
             from .pdf_ops import pdf_to_images_zip
             dst = work_dir / f"{stem}_slides.zip"
             info = pdf_to_images_zip(tmp_pdf, dst, fmt=t_ext, dpi=int(opts.get("dpi", 150)))
+            return dst, dst.name, info
+        if t_ext == "cbz":
+            tmp_pdf = work_dir / f"{stem}_slides.pdf"
+            convert_file_to_pdf(src, tmp_pdf, work_dir)
+            from .pdf_ops import pdf_to_images_zip
+            dst = work_dir / f"{stem}.cbz"
+            info = pdf_to_images_zip(tmp_pdf, dst, fmt="png", dpi=int(opts.get("dpi", 150)))
             return dst, dst.name, info
         if t_ext == "txt":
             tmp_pdf = work_dir / f"{stem}_slides.pdf"
@@ -790,32 +997,40 @@ def convert_universal(
         out = _run_libreoffice(src, t_ext, work_dir)
         return out, f"{stem}.{t_ext}", {"engine": "libreoffice"}
 
-    # 9. Documents, Markup & Subtitles <-> Documents / Images
+    # 8b. Ebooks & Comics (EPUB / FB2 / MOBI / AZW3 / CBZ / XPS / OXPS)
+    if src_cat == "ebook":
+        if t_ext in ("png", "jpg", "jpeg"):
+            tmp_pdf = work_dir / f"{stem}.pdf"
+            convert_file_to_pdf(src, tmp_pdf, work_dir)
+            from .pdf_ops import pdf_to_images_zip
+            dst = work_dir / f"{stem}_pages.zip"
+            info = pdf_to_images_zip(tmp_pdf, dst, fmt=t_ext, dpi=int(opts.get("dpi", 160)))
+            return dst, dst.name, info
+        if t_ext == "cbz":
+            tmp_pdf = work_dir / f"{stem}.pdf"
+            convert_file_to_pdf(src, tmp_pdf, work_dir)
+            from .pdf_ops import pdf_to_images_zip
+            dst = work_dir / f"{stem}.cbz"
+            info = pdf_to_images_zip(tmp_pdf, dst, fmt="png", dpi=int(opts.get("dpi", 150)))
+            return dst, dst.name, info
+        dst = work_dir / f"{stem}.{t_ext}"
+        if src_ext in ("epub", "fb2") and shutil.which("pandoc") and _run_pandoc(src, dst):
+            return dst, dst.name, {"engine": "pandoc"}
+        # Fallback via PyMuPDF native open (handles EPUB, FB2, MOBI, CBZ, XPS, OXPS!)
+        doc = fitz.open(str(src))
+        try:
+            if t_ext == "txt":
+                txt = "\n\n".join(pg.get_text("text") or "" for pg in doc)
+                dst.write_text(txt, encoding="utf-8")
+                return dst, dst.name, {"engine": "pymupdf", "chars": len(txt)}
+            tmp_pdf = work_dir / f"{stem}_eb.pdf"
+            tmp_pdf.write_bytes(doc.convert_to_pdf())
+        finally:
+            doc.close()
+        return convert_universal(tmp_pdf, t_ext, work_dir, opts)
+
+    # 9. Documents, Markup & Notebooks <-> Documents / Ebooks / Slides / Images
     if src_cat in ("document", "text"):
-        if src_ext in ("srt", "vtt") and t_ext in ("srt", "vtt", "txt"):
-            dst = work_dir / f"{stem}.{t_ext}"
-            if t_ext in ("srt", "vtt") and shutil.which("ffmpeg"):
-                proc = subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(src), str(dst)],
-                    capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
-                )
-                if proc.returncode == 0 and dst.exists():
-                    return dst, dst.name, {"engine": "ffmpeg"}
-            raw = src.read_text(encoding="utf-8", errors="replace")
-            import re as _re
-            if t_ext == "vtt":
-                body = _re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", raw)
-                if not body.lstrip().startswith("WEBVTT"):
-                    body = "WEBVTT\n\n" + body
-                dst.write_text(body, encoding="utf-8")
-            elif t_ext == "srt":
-                lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("WEBVTT")]
-                body = _re.sub(r"(\d{2}:\d{2}:\d{2})\.(\d{3})", r"\1,\2", "\n".join(lines))
-                dst.write_text(body, encoding="utf-8")
-            else:
-                cleaned = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().isdigit() and "-->" not in ln and not ln.strip().startswith("WEBVTT")]
-                dst.write_text("\n".join(cleaned) + "\n", encoding="utf-8")
-            return dst, dst.name, {"engine": "subtitle"}
         if t_ext in ("png", "jpg", "jpeg"):
             tmp_pdf = work_dir / f"{stem}.pdf"
             convert_file_to_pdf(src, tmp_pdf, work_dir)
@@ -824,7 +1039,12 @@ def convert_universal(
             info = pdf_to_images_zip(tmp_pdf, dst, fmt=t_ext, dpi=int(opts.get("dpi", 160)))
             return dst, dst.name, info
         dst = work_dir / f"{stem}.{t_ext}"
-        if shutil.which("pandoc") and src_ext in ("md", "markdown", "html", "htm", "rst", "tex", "latex", "org", "epub", "docx", "odt", "rtf", "txt", "fb2"):
+        pandoc_inputs = (
+            "md", "markdown", "html", "htm", "rst", "tex", "latex", "org",
+            "adoc", "asciidoc", "mediawiki", "textile", "docbook", "ipynb",
+            "typ", "opml", "man", "bib", "bibtex", "docx", "odt", "rtf", "txt",
+        )
+        if shutil.which("pandoc") and src_ext in pandoc_inputs:
             if _run_pandoc(src, dst):
                 return dst, dst.name, {"engine": "pandoc"}
         if find_libreoffice_bin():
