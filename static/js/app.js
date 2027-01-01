@@ -1,4 +1,4 @@
-import { apiJson, describeFileMeta, escapeHtml, fmtBytes, toast, uploadFiles } from "./api.js";
+import { apiJson, describeFileMeta, escapeHtml, fmtBytes, toast, uploadFiles } from "./api.js?v=3";
 import {
   attachCropBox,
   attachRedactionBoxes,
@@ -9,9 +9,9 @@ import {
   renderReorderFileGrid,
   renderSinglePage,
   renderWatermarkPreview,
-} from "./canvas.js";
-import { ICONS } from "./icons.js";
-import { DEFAULT_PIPELINE_PRESETS, PIPELINE_OPS, TOOL_CATEGORIES, TOOL_MAP, TOOLS } from "./tools-registry.js";
+} from "./canvas.js?v=3";
+import { ICONS } from "./icons.js?v=3";
+import { DEFAULT_PIPELINE_PRESETS, PIPELINE_OPS, TOOL_CATEGORIES, TOOL_MAP, TOOLS } from "./tools-registry.js?v=3";
 
 const state = {
   view: "convert", // convert | tools | editor | batch
@@ -144,7 +144,7 @@ async function init() {
 }
 
 function initTheme() {
-  const saved = localStorage.getItem("folio_theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  const saved = localStorage.getItem("folio_theme") || "light";
   setTheme(saved);
 }
 function setTheme(t) {
@@ -368,9 +368,8 @@ function renderConvertView() {
   const hero = document.getElementById("conv-hero");
   const wrap = document.getElementById("conv-queue-wrap");
   const hasFiles = state.files.length > 0;
-  hero.querySelector(".drop-box").classList.toggle("hidden", hasFiles);
-  hero.querySelector("h1").style.fontSize = hasFiles ? "26px" : "";
-  hero.style.padding = hasFiles ? "4px 0 8px" : "";
+  hero.classList.toggle("compact", hasFiles);
+  hero.querySelector(".upload-bar").classList.toggle("hidden", hasFiles);
   wrap.classList.toggle("hidden", !hasFiles);
   if (!hasFiles) return;
 

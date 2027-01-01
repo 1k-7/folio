@@ -159,7 +159,7 @@ export function triggerDownload(url, filename) {
 }
 
 export function toast(message, kind = "info", duration = 3600) {
-  const container = document.getElementById("toast-container");
+  const container = document.getElementById("toasts");
   if (!container) return null;
   const el = document.createElement("div");
   el.className = `toast ${kind}`;

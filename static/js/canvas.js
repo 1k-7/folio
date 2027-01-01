@@ -1,7 +1,7 @@
 // Interactive page grid (fixed cross-browser drag-reorder + arrow buttons),
 // sign/stamp/text/highlight overlay, redact drawing, crop box, live watermark preview, inspect & diff.
 
-import { escapeHtml, fmtBytes } from "./api.js";
+import { escapeHtml, fmtBytes } from "./api.js?v=3";
 
 function pageUrl(fileId, pageIdx, width = 300, rotate = 0, password = "") {
   const q = new URLSearchParams({ width: String(width), rotate: String(rotate) });

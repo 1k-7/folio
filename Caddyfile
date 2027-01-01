@@ -1,5 +1,5 @@
-# Replace pdf.yourdomain.com with your actual subdomain
-pdf.yourdomain.com {
+# Replace convert.yourdomain.com with your actual subdomain
+convert.yourdomain.com {
     encode gzip zstd
 
     request_body {

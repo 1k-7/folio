@@ -19,7 +19,7 @@ UPLOAD_CHUNK_BYTES = max(1, min(64, UPLOAD_CHUNK_MB)) * 1024 * 1024
 FILE_TTL_SECONDS = int(os.getenv("FOLIO_FILE_TTL_SECONDS", "7200"))  # 2 hours default
 CLEANUP_INTERVAL_SECONDS = int(os.getenv("FOLIO_CLEANUP_INTERVAL_SECONDS", "300"))
 SUBPROCESS_TIMEOUT_SECONDS = int(os.getenv("FOLIO_TIMEOUT_SECONDS", "180"))
-APP_NAME = os.getenv("FOLIO_APP_NAME", "Folio")
+APP_NAME = os.getenv("FOLIO_APP_NAME", "Convert")
 PUBLIC_BASE_URL = os.getenv("FOLIO_PUBLIC_URL", "")
 ENABLE_AUTH = os.getenv("FOLIO_BASIC_USER", "") != "" and os.getenv("FOLIO_BASIC_PASS", "") != ""
 BASIC_USER = os.getenv("FOLIO_BASIC_USER", "")

@@ -128,6 +128,15 @@ from .ratelimit import rate_limit_middleware
 app.middleware("http")(rate_limit_middleware)
 
 
+@app.middleware("http")
+async def _no_stale_static_middleware(request: Request, call_next):
+    response = await call_next(request)
+    p = request.url.path
+    if p == "/" or p.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
+
 def _wrap_output(
     out_path: Path,
     download_name: str,
