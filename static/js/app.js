@@ -625,13 +625,12 @@ function renderEditorCanvas() {
           const ia = state.files.findIndex((f) => f.id === idA);
           const ib = state.files.findIndex((f) => f.id === idB);
           if (ia >= 0 && ib >= 0) [state.files[ia], state.files[ib]] = [state.files[ib], state.files[ia]];
-        } else if (action === "moveBefore") {
+        } else if (action === "moveTo") {
           const ia = state.files.findIndex((f) => f.id === idA);
           const ib = state.files.findIndex((f) => f.id === idB);
           if (ia >= 0 && ib >= 0) {
             const [moved] = state.files.splice(ia, 1);
-            const target = state.files.findIndex((f) => f.id === idB);
-            state.files.splice(target, 0, moved);
+            state.files.splice(ib, 0, moved);
           }
         }
         renderEditor();

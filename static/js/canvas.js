@@ -129,10 +129,8 @@ export function renderPageGrid({
         e.preventDefault();
         if (dragFrom === null || dragFrom === pos) return;
         e.dataTransfer.dropEffect = "move";
-        const rect = card.getBoundingClientRect();
-        const after = e.clientX > rect.left + rect.width / 2;
         grid.querySelectorAll(".drop-before,.drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after"));
-        card.classList.add(after ? "drop-after" : "drop-before");
+        card.classList.add(dragFrom < pos ? "drop-after" : "drop-before");
       });
       card.addEventListener("drop", (e) => {
         e.preventDefault();
@@ -140,14 +138,8 @@ export function renderPageGrid({
         const raw = e.dataTransfer.getData("text/plain");
         const from = dragFrom !== null ? dragFrom : (raw !== "" ? Number(raw) : null);
         if (from === null || Number.isNaN(from) || from === pos) { clearIndicators(); return; }
-        const rect = card.getBoundingClientRect();
-        const after = e.clientX > rect.left + rect.width / 2;
         const [moved] = pages.splice(from, 1);
-        let target = pos;
-        if (from < pos) target -= 1;
-        if (after) target += 1;
-        target = Math.max(0, Math.min(pages.length, target));
-        pages.splice(target, 0, moved);
+        pages.splice(pos, 0, moved);
         dragFrom = null;
         clearIndicators();
         onUpdate("rerender");
@@ -229,13 +221,14 @@ export function renderReorderFileGrid({ stage, toolbar, files, onReorder }) {
     card.addEventListener("dragover", (e) => {
       e.preventDefault();
       if (dragFrom === null || dragFrom === pos) return;
-      card.classList.add("drop-before");
+      grid.querySelectorAll(".drop-before,.drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after"));
+      card.classList.add(dragFrom < pos ? "drop-after" : "drop-before");
     });
-    card.addEventListener("dragleave", () => card.classList.remove("drop-before"));
+    card.addEventListener("dragleave", () => card.classList.remove("drop-before", "drop-after"));
     card.addEventListener("drop", (e) => {
       e.preventDefault();
       const fromId = e.dataTransfer.getData("text/plain") || (dragFrom !== null ? files[dragFrom]?.id : null);
-      if (fromId && fromId !== f.id) onReorder("moveBefore", fromId, f.id);
+      if (fromId && fromId !== f.id) onReorder("moveTo", fromId, f.id);
     });
     grid.appendChild(card);
   });
