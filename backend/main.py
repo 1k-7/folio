@@ -123,6 +123,10 @@ app = FastAPI(
     dependencies=[Depends(_check_auth)],
 )
 
+from .ratelimit import rate_limit_middleware
+
+app.middleware("http")(rate_limit_middleware)
+
 
 def _wrap_output(
     out_path: Path,
@@ -179,6 +183,15 @@ def capabilities():
         "max_upload_mb": config.MAX_UPLOAD_MB,
         "upload_chunk_mb": config.UPLOAD_CHUNK_MB,
         "file_ttl_seconds": config.FILE_TTL_SECONDS,
+        "public_history": config.PUBLIC_HISTORY,
+        "rate_limits": {
+            "enabled": config.RATE_LIMIT_ENABLED,
+            "jobs_per_min": config.RATE_LIMIT_JOBS_PER_MIN,
+            "uploads_per_min": config.RATE_LIMIT_UPLOADS_PER_MIN,
+            "chunks_per_min": config.RATE_LIMIT_CHUNKS_PER_MIN,
+            "max_concurrent_per_ip": config.MAX_CONCURRENT_JOBS_PER_IP,
+            "max_concurrent_global": config.MAX_CONCURRENT_JOBS_GLOBAL,
+        },
         "engines": detect_engines(),
         "ocr_languages": get_tesseract_langs(),
         "redaction_patterns": list(REDACTION_PATTERNS.keys()),
@@ -350,6 +363,8 @@ def promote_output_to_input(file_id: str):
 
 @app.get("/api/files")
 def list_history(kind: str = Query("output"), limit: int = Query(30, ge=1, le=100)):
+    if not config.PUBLIC_HISTORY:
+        return {"files": []}
     return {"files": list_records(kind=kind, limit=limit)}
 
 

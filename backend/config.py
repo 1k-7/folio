@@ -25,5 +25,18 @@ ENABLE_AUTH = os.getenv("FOLIO_BASIC_USER", "") != "" and os.getenv("FOLIO_BASIC
 BASIC_USER = os.getenv("FOLIO_BASIC_USER", "")
 BASIC_PASS = os.getenv("FOLIO_BASIC_PASS", "")
 
+# Rate limiting & abuse protection (for open public instances)
+RATE_LIMIT_ENABLED = os.getenv("FOLIO_RATE_LIMIT_ENABLED", "true").lower() not in ("0", "false", "no")
+TRUST_PROXY_HEADERS = os.getenv("FOLIO_TRUST_PROXY_HEADERS", "true").lower() not in ("0", "false", "no")
+RATE_LIMIT_JOBS_PER_MIN = int(os.getenv("FOLIO_RATE_LIMIT_JOBS_PER_MIN", "20"))
+RATE_LIMIT_UPLOADS_PER_MIN = int(os.getenv("FOLIO_RATE_LIMIT_UPLOADS_PER_MIN", "30"))
+RATE_LIMIT_CHUNKS_PER_MIN = int(os.getenv("FOLIO_RATE_LIMIT_CHUNKS_PER_MIN", "150"))
+RATE_LIMIT_READS_PER_MIN = int(os.getenv("FOLIO_RATE_LIMIT_READS_PER_MIN", "240"))
+MAX_CONCURRENT_JOBS_PER_IP = int(os.getenv("FOLIO_MAX_CONCURRENT_JOBS_PER_IP", "2"))
+MAX_CONCURRENT_JOBS_GLOBAL = int(os.getenv("FOLIO_MAX_CONCURRENT_JOBS_GLOBAL", "4"))
+
+# Privacy: disable global shared /api/files listing on public (no-auth) instances
+PUBLIC_HISTORY = os.getenv("FOLIO_PUBLIC_HISTORY", "true" if ENABLE_AUTH else "false").lower() in ("1", "true", "yes")
+
 for _d in (STORAGE_ROOT, UPLOAD_DIR, OUTPUT_DIR, CACHE_DIR, TMP_DIR):
     _d.mkdir(parents=True, exist_ok=True)

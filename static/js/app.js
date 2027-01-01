@@ -1332,8 +1332,32 @@ async function runActiveTool() {
   }
 }
 
+function loadLocalHistory() {
+  try {
+    const raw = localStorage.getItem("folio_my_history_v1");
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+function saveLocalHistory(items) {
+  try { localStorage.setItem("folio_my_history_v1", JSON.stringify(items.slice(0, 30))); } catch {}
+}
+
 async function handleJobSuccess(res) {
   state.lastResult = res;
+  const mine = loadLocalHistory().filter((x) => x.id !== res.id);
+  mine.unshift({
+    id: res.id,
+    name: res.name,
+    ext: res.ext,
+    size: res.size,
+    operation: res.operation,
+    elapsed_ms: res.elapsed_ms,
+    created_at: res.created_at || Date.now() / 1000,
+    download_url: res.download_url,
+  });
+  saveLocalHistory(mine);
   toast(`Ready: ${res.name} (${fmtBytes(res.size)})`, "ok");
   await refreshHistory();
   if (state.view === "studio") renderInspector();
@@ -1588,8 +1612,16 @@ async function runActivePipeline() {
 // ─── History Drawer / Modals ──────────────────────────────────────────────────
 async function refreshHistory() {
   try {
-    const data = await apiJson("/api/files?kind=output&limit=30");
-    state.history = data.files || [];
+    if (state.caps?.public_history) {
+      const data = await apiJson("/api/files?kind=output&limit=30");
+      state.history = data.files || [];
+    } else {
+      const ttl = state.caps?.file_ttl_seconds || 7200;
+      const nowSec = Date.now() / 1000;
+      const filtered = loadLocalHistory().filter((f) => !f.created_at || (nowSec - f.created_at) < ttl);
+      saveLocalHistory(filtered);
+      state.history = filtered;
+    }
     const badge = document.getElementById("history-count");
     if (badge) {
       badge.textContent = String(state.history.length);
@@ -1598,7 +1630,7 @@ async function refreshHistory() {
     const list = document.getElementById("history-list");
     if (!list) return;
     if (!state.history.length) {
-      list.innerHTML = `<div class="field-hint" style="padding:20px 0;text-align:center">Processed outputs will appear here.</div>`;
+      list.innerHTML = `<div class="field-hint" style="padding:20px 0;text-align:center">Your processed outputs appear here (private to your browser).</div>`;
       return;
     }
     list.innerHTML = state.history.map((f) => `
@@ -1619,7 +1651,9 @@ async function refreshHistory() {
       if (rec) openPreviewModal(rec);
     }));
     list.querySelectorAll("[data-hdel]").forEach((b) => b.addEventListener("click", async () => {
-      await apiJson(`/api/files/${b.dataset.hdel}`, { method: "DELETE" });
+      const id = b.dataset.hdel;
+      await apiJson(`/api/files/${id}`, { method: "DELETE" }).catch(() => {});
+      saveLocalHistory(loadLocalHistory().filter((x) => x.id !== id));
       await refreshHistory();
     }));
   } catch {}
@@ -1660,7 +1694,9 @@ async function openEnginesModal() {
   if (!state.caps) state.caps = await apiJson("/api/capabilities");
   const list = Object.values(state.caps.engines || {});
   const onCount = list.filter((e) => e.available).length;
-  sub.textContent = `${onCount} of ${list.length} engines installed · ${state.caps.total_extensions}+ supported extensions · OCR langs: ${(state.caps.ocr_languages || []).join(", ") || "none"}`;
+  const rl = state.caps.rate_limits;
+  const rlText = rl?.enabled ? ` · Rate limit: ${rl.jobs_per_min} jobs/min` : "";
+  sub.textContent = `${onCount} of ${list.length} engines installed · ${state.caps.total_extensions}+ extensions · OCR: ${(state.caps.ocr_languages || []).join(", ") || "none"}${rlText}`;
   body.innerHTML = list.map((e) => `
     <div class="engine-row">
       <div>
