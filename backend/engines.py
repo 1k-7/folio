@@ -261,10 +261,16 @@ TARGET_FORMATS_BY_CATEGORY: Dict[str, List[dict]] = {
         {"ext": "mkv", "label": "MKV", "group": "Video"},
         {"ext": "mov", "label": "MOV", "group": "Video"},
         {"ext": "avi", "label": "AVI", "group": "Video"},
+        {"ext": "flv", "label": "FLV", "group": "Video"},
+        {"ext": "wmv", "label": "WMV", "group": "Video"},
         {"ext": "gif", "label": "GIF (Animated)", "group": "Images"},
+        {"ext": "png", "label": "PNG (Thumbnail Frame)", "group": "Images"},
         {"ext": "mp3", "label": "MP3 (Audio Only)", "group": "Audio"},
+        {"ext": "m4a", "label": "M4A (Audio Only)", "group": "Audio"},
         {"ext": "wav", "label": "WAV (Audio Only)", "group": "Audio"},
         {"ext": "flac", "label": "FLAC (Audio Only)", "group": "Audio"},
+        {"ext": "opus", "label": "OPUS (Audio Only)", "group": "Audio"},
+        {"ext": "ogg", "label": "OGG (Audio Only)", "group": "Audio"},
     ],
     "archive": [
         {"ext": "zip", "label": "ZIP", "group": "Archives"},
@@ -281,6 +287,8 @@ TARGET_FORMATS_BY_CATEGORY: Dict[str, List[dict]] = {
         {"ext": "docx", "label": "DOCX", "group": "Documents"},
         {"ext": "md", "label": "Markdown", "group": "Documents"},
         {"ext": "txt", "label": "TXT", "group": "Documents"},
+        {"ext": "vtt", "label": "VTT (Subtitles)", "group": "Subtitles"},
+        {"ext": "srt", "label": "SRT (Subtitles)", "group": "Subtitles"},
     ],
 }
 

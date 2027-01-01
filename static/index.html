@@ -3,246 +3,257 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Folio — PDF &amp; Universal File Workbench</title>
-  <meta name="description" content="Self-hosted, ad-free PDF suite and universal file converter supporting documents, spreadsheets, presentations, images, audio, video, and archives." />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='4' y='3' width='13' height='18' rx='2' stroke='%23141418' stroke-width='2'/%3E%3Cpath d='M8 8h5M8 12h5M8 16h3' stroke='%23141418' stroke-width='1.8' stroke-linecap='round'/%3E%3Crect x='14' y='13' width='6' height='8' rx='1.2' fill='%23d63b25'/%3E%3C/svg%3E" />
+  <title>Folio — Universal File Converter</title>
+  <meta name="description" content="Convert any file — documents, images, audio, video, spreadsheets, data, presentations, ebooks, subtitles, and archives. Plus a full PDF toolkit." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='4' y='3' width='13' height='18' rx='2' stroke='%23111' stroke-width='2'/%3E%3Crect x='14' y='13' width='6' height='8' rx='1' fill='%23dc2626'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Caveat:wght@600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/styles.css" />
 </head>
 <body>
-  <!-- Global Drag-and-Drop Curtain -->
-  <div id="global-drop-curtain" class="drop-curtain" aria-hidden="true">
-    <div class="drop-curtain-inner">
-      <div class="drop-curtain-icon" id="curtain-icon"></div>
-      <div class="drop-curtain-title">Release to load files into Folio</div>
-      <div class="drop-curtain-sub">PDF, Office, Images, HEIC, SVG, Audio, Video, Data &amp; Archives</div>
-    </div>
+  <!-- Window Drag Overlay -->
+  <div id="drop-overlay" class="drop-overlay" aria-hidden="true">
+    <div class="drop-overlay-box">Drop files to add</div>
   </div>
 
-  <!-- Top Navigation -->
-  <header class="topbar">
-    <div class="topbar-left">
-      <button type="button" id="brand-btn" class="brand" aria-label="Folio Home">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
-            <rect x="4" y="3" width="13" height="18" rx="2" stroke="currentColor" stroke-width="1.8"/>
-            <path d="M8 8h5M8 12h5M8 16h3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-            <rect x="14" y="13" width="6" height="8" rx="1.2" fill="var(--accent)"/>
+  <!-- Minimal Top Header -->
+  <header class="header">
+    <div class="header-inner">
+      <div class="header-left">
+        <button type="button" id="brand-btn" class="logo">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <rect x="2.5" y="2" width="11" height="16" rx="1.8" stroke="currentColor" stroke-width="1.8"/>
+            <rect x="11.5" y="10.5" width="6" height="7.5" rx="1.2" fill="var(--red)"/>
           </svg>
-        </span>
-        <span class="brand-name">Folio</span>
-      </button>
+          <span>Folio</span>
+        </button>
+        <nav class="nav" aria-label="Main">
+          <button type="button" class="nav-link active" data-view="convert" id="nav-convert">Convert</button>
+          <button type="button" class="nav-link" data-view="tools" id="nav-tools">PDF Tools</button>
+          <button type="button" class="nav-link" data-view="batch" id="nav-batch">Workflows</button>
+        </nav>
+      </div>
 
-      <nav class="nav-tabs" aria-label="Primary">
-        <button type="button" class="nav-tab active" data-view="studio" id="nav-studio">Studio</button>
-        <button type="button" class="nav-tab" data-view="tools" id="nav-tools">All Tools</button>
-        <button type="button" class="nav-tab" data-view="convert" id="nav-convert">Convert</button>
-        <button type="button" class="nav-tab" data-view="pipelines" id="nav-pipelines">Pipelines</button>
-      </nav>
-    </div>
-
-    <div class="topbar-right">
-      <button type="button" id="cmd-palette-trigger" class="cmd-trigger" title="Command Palette (Cmd/Ctrl + K)">
-        <span class="cmd-trigger-icon" id="search-icon-slot"></span>
-        <span class="cmd-trigger-label">Search tools…</span>
-        <kbd>⌘K</kbd>
-      </button>
-
-      <button type="button" id="engines-btn" class="icon-btn" title="Server engines & supported formats">
-        <span class="status-dot" id="engine-status-dot"></span>
-        <span class="btn-text-hide-sm">Engines</span>
-      </button>
-
-      <button type="button" id="history-btn" class="icon-btn" title="Processed outputs & history">
-        <span id="history-icon-slot"></span>
-        <span class="badge-count hidden" id="history-count">0</span>
-      </button>
-
-      <button type="button" id="theme-toggle" class="icon-btn" title="Toggle light / dark theme" aria-label="Toggle theme">
-        <span id="theme-icon-slot"></span>
-      </button>
+      <div class="header-right">
+        <button type="button" id="cmd-btn" class="hdr-btn" title="Search tools (⌘K)">
+          <span id="icon-search"></span>
+          <span class="hide-xs">Search</span>
+        </button>
+        <button type="button" id="history-btn" class="hdr-btn" title="Recent downloads">
+          <span id="icon-history"></span>
+          <span class="count hidden" id="history-count">0</span>
+        </button>
+        <button type="button" id="theme-btn" class="hdr-btn" title="Toggle theme" aria-label="Toggle theme">
+          <span id="icon-theme"></span>
+        </button>
+      </div>
     </div>
   </header>
 
-  <!-- Hidden global file input -->
+  <!-- Hidden file pickers -->
   <input type="file" id="file-input" multiple class="sr-only" />
   <input type="file" id="sig-upload-input" accept="image/*" class="sr-only" />
   <input type="file" id="wm-image-input" accept="image/*" class="sr-only" />
 
-  <!-- Main Application Shell -->
-  <main id="app-main" class="app-main">
-    <!-- STUDIO VIEW -->
-    <section id="view-studio" class="view active">
-      <!-- Empty Dropzone State -->
-      <div id="studio-empty" class="studio-empty">
-        <div class="hero-copy">
-          <h1>Precision document &amp; file studio.</h1>
-          <p class="hero-sub">Private, self-hosted processing for PDFs, Office suites, images, data, audio, video, and archives — zero ads, zero size paywalls, zero uploads to third parties.</p>
-        </div>
-
-        <div id="hero-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop files or click to browse">
-          <div class="dropzone-art" aria-hidden="true">
-            <div class="sheet sheet-back"></div>
-            <div class="sheet sheet-mid"></div>
-            <div class="sheet sheet-front">
-              <div class="sheet-bar"></div>
-              <div class="sheet-line w80"></div>
-              <div class="sheet-line w60"></div>
-              <div class="sheet-line w70"></div>
-              <div class="sheet-plus" id="dropzone-plus-slot"></div>
+  <main class="main">
+    <!-- ═══ 1. CONVERT (DEFAULT HOME — CONVERTIO STYLE) ═══ -->
+    <section id="view-convert" class="view active">
+      <div class="container">
+        <div id="conv-hero" class="hero">
+          <h1>File Converter</h1>
+          <p class="muted">Convert documents, images, audio, video, spreadsheets, data, ebooks &amp; archives. Free, private, no limits.</p>
+          <div class="drop-box" id="main-dropzone">
+            <button type="button" class="btn btn-red btn-xl" id="choose-files-btn">Choose Files</button>
+            <div class="drop-hint">or drop any file here — 100+ formats supported</div>
+            <div class="drop-links" onclick="event.stopPropagation()">
+              <button type="button" class="text-link" id="sample-btn">Try sample PDF</button>
+              <span class="sep">·</span>
+              <button type="button" class="text-link" id="sample-compare-btn">Compare 2 PDFs</button>
+              <span class="sep">·</span>
+              <button type="button" class="text-link" id="markup-link-btn">Markdown → PDF</button>
             </div>
           </div>
-          <div class="dropzone-title">Drop any file here, or <span class="link-accent">browse</span></div>
-          <div class="dropzone-meta" id="dropzone-meta">PDF · DOCX · XLSX · PPTX · HEIC · AVIF · SVG · MP4 · MP3 · CSV · JSON · 7Z · ZIP</div>
-          <div class="dropzone-actions" onclick="event.stopPropagation()">
-            <button type="button" class="btn btn-subtle" id="try-sample-btn">Try sample PDF</button>
-            <button type="button" class="btn btn-subtle" id="try-compare-btn">Load 2 samples to compare</button>
-            <button type="button" class="btn btn-subtle" id="open-markup-btn">Markdown / HTML → PDF</button>
+        </div>
+
+        <!-- Active File Queue (Convertio row list) -->
+        <div id="conv-queue-wrap" class="queue-wrap hidden">
+          <div class="queue-head">
+            <span id="queue-summary" class="muted">0 files</span>
+            <div class="queue-head-actions">
+              <label class="inline-label hidden" id="bulk-target-wrap">
+                Convert all to
+                <select id="bulk-target-select" class="select select-sm"></select>
+              </label>
+              <button type="button" class="btn btn-ghost btn-sm" id="queue-add-btn">+ Add files</button>
+              <button type="button" class="btn btn-ghost btn-sm text-red" id="queue-clear-btn">Clear</button>
+            </div>
+          </div>
+
+          <div id="conv-rows" class="queue-list"></div>
+
+          <!-- Inline quick conversion settings (shown only when needed) -->
+          <div id="conv-settings-bar" class="settings-bar hidden">
+            <label>Image quality <input type="number" id="opt-quality" class="input input-xs mono" min="10" max="100" value="88" /></label>
+            <label>PDF→Img DPI <input type="number" id="opt-dpi" class="input input-xs mono" min="72" max="600" value="180" /></label>
+            <label>Max width (px) <input type="number" id="opt-width" class="input input-xs mono" placeholder="Auto" /></label>
+            <label>Audio bitrate <input type="text" id="opt-bitrate" class="input input-xs mono" value="192k" /></label>
+            <label class="inline-check"><input type="checkbox" id="opt-exif" checked /> Strip EXIF</label>
+          </div>
+
+          <div class="queue-foot">
+            <div class="queue-foot-left">
+              <button type="button" class="btn btn-outline" id="toggle-conv-settings">Options</button>
+              <button type="button" class="btn btn-outline" id="pack-zip-btn">Zip all</button>
+              <button type="button" class="btn btn-outline hidden" id="merge-all-btn">Merge to PDF</button>
+            </div>
+            <button type="button" class="btn btn-red btn-lg" id="convert-all-btn">Convert</button>
           </div>
         </div>
 
-        <div class="quick-strip">
-          <div class="quick-strip-label">Common workflows</div>
-          <div id="quick-tools-grid" class="quick-tools-grid"></div>
-        </div>
-
-        <div class="format-bar" id="format-summary-bar"></div>
-      </div>
-
-      <!-- Active Workbench State -->
-      <div id="studio-workbench" class="workbench hidden">
-        <!-- Loaded File Rail -->
-        <div class="file-rail">
-          <div class="file-rail-list" id="loaded-files-list"></div>
-          <div class="file-rail-actions">
-            <button type="button" class="btn btn-ghost btn-sm" id="add-more-files-btn">+ Add files</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="pack-zip-btn" title="Pack all loaded files into an archive">Pack ZIP</button>
-            <button type="button" class="btn btn-ghost btn-sm danger-text" id="clear-files-btn">Clear</button>
+        <!-- Supported Format Categories -->
+        <div class="home-tools" style="margin-top:28px">
+          <div class="home-tools-head">
+            <span>Supported conversions</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;font-size:12.5px;color:var(--text-2);border:1px solid var(--border);border-radius:8px;padding:14px 16px;background:var(--bg-soft)">
+            <div><strong style="color:var(--text);display:block;margin-bottom:2px">Documents &amp; Ebooks</strong>PDF, DOCX, DOC, ODT, RTF, TXT, MD, HTML, EPUB, TEX, RST, FB2</div>
+            <div><strong style="color:var(--text);display:block;margin-bottom:2px">Images</strong>PNG, JPG, WEBP, AVIF, HEIC, SVG, GIF, TIFF, BMP, ICO, PSD, EPS</div>
+            <div><strong style="color:var(--text);display:block;margin-bottom:2px">Audio &amp; Video</strong>MP4, MKV, WEBM, MOV, AVI, GIF, MP3, WAV, FLAC, M4A, OGG, OPUS</div>
+            <div><strong style="color:var(--text);display:block;margin-bottom:2px">Data &amp; Slides</strong>XLSX, XLS, ODS, CSV, TSV, JSON, YAML, XML, SQL, PPTX, ODP</div>
+            <div><strong style="color:var(--text);display:block;margin-bottom:2px">Archives &amp; Subtitles</strong>ZIP, 7Z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, RAR (extract), SRT, VTT</div>
           </div>
         </div>
 
-        <!-- Tool Switcher Strip (auto-filtered + pinned) -->
-        <div class="tool-ribbon" id="tool-ribbon"></div>
-
-        <!-- Two-Column Workspace -->
-        <div class="workbench-grid">
-          <div class="canvas-pane" id="canvas-pane">
-            <div class="canvas-toolbar" id="canvas-toolbar"></div>
-            <div class="canvas-stage" id="canvas-stage"></div>
+        <!-- Minimal PDF Tools Strip below -->
+        <div class="home-tools" style="margin-top:28px">
+          <div class="home-tools-head">
+            <span>PDF &amp; document tools</span>
+            <button type="button" class="text-link" id="see-all-tools-btn">View all 30+ →</button>
           </div>
-
-          <aside class="inspector-pane" id="inspector-pane">
-            <div class="inspector-head" id="inspector-head"></div>
-            <div class="inspector-body" id="inspector-body"></div>
-            <div class="inspector-foot" id="inspector-foot"></div>
-          </aside>
+          <div id="home-tools-list" class="flat-grid"></div>
         </div>
       </div>
     </section>
 
-    <!-- ALL TOOLS VIEW -->
+    <!-- ═══ 2. ALL PDF TOOLS ═══ -->
     <section id="view-tools" class="view">
-      <div class="page-header">
-        <div>
-          <h2>All tools</h2>
-          <p class="page-sub">Every PDF, extraction, redaction, security, layout, and conversion operation in one clean directory.</p>
+      <div class="container">
+        <div class="page-head">
+          <h2>PDF Tools</h2>
+          <input type="search" id="tools-search" class="input search-input" placeholder="Search tools…" />
         </div>
-        <div class="filter-controls">
-          <input type="search" id="tools-search-input" class="input" placeholder="Filter tools…" />
-        </div>
+        <div class="tabs" id="tools-tabs"></div>
+        <div id="tools-grid" class="dir-grid"></div>
       </div>
-      <div class="category-chips" id="tools-category-chips"></div>
-      <div class="tools-directory" id="tools-directory"></div>
     </section>
 
-    <!-- UNIVERSAL CONVERT VIEW -->
-    <section id="view-convert" class="view">
-      <div class="page-header">
-        <div>
-          <h2>Universal converter</h2>
-          <p class="page-sub">Batch convert documents, PDFs, spreadsheets, structured data, slides, images, audio, video, and archives.</p>
+    <!-- ═══ 3. FOCUSED TOOL WORKSPACE ═══ -->
+    <section id="view-editor" class="view">
+      <div class="editor-bar">
+        <div class="editor-bar-left">
+          <button type="button" class="btn btn-ghost btn-sm" id="editor-back-btn">← Tools</button>
+          <span class="bar-sep">/</span>
+          <strong id="editor-title">Tool</strong>
+          <select id="editor-file-select" class="select select-sm hidden"></select>
         </div>
-        <button type="button" class="btn btn-subtle" id="convert-add-btn">+ Add files</button>
+        <div class="editor-bar-right">
+          <button type="button" class="btn btn-ghost btn-sm" id="editor-add-file-btn">+ Add file</button>
+          <button type="button" class="btn btn-red" id="editor-run-btn">Run</button>
+        </div>
       </div>
-      <div id="convert-workspace" class="convert-workspace"></div>
+
+      <!-- Inline result strip right below header (always visible!) -->
+      <div id="editor-result" class="result-bar hidden"></div>
+
+      <div class="editor-layout">
+        <div class="editor-main">
+          <div id="editor-toolbar" class="editor-toolbar"></div>
+          <div id="editor-stage" class="editor-stage"></div>
+        </div>
+        <aside id="editor-side" class="editor-side"></aside>
+      </div>
     </section>
 
-    <!-- PIPELINES VIEW -->
-    <section id="view-pipelines" class="view">
-      <div class="page-header">
-        <div>
-          <h2>Workflow pipelines</h2>
-          <p class="page-sub">Chain multiple operations into a reusable one-click recipe. Runs server-side in sequence on every file in your batch.</p>
+    <!-- ═══ 4. WORKFLOWS (BATCH RECIPES) ═══ -->
+    <section id="view-batch" class="view">
+      <div class="container">
+        <div class="page-head">
+          <div>
+            <h2>Workflows</h2>
+            <p class="muted" style="margin:2px 0 0;font-size:13.5px">Chain multiple PDF steps and run them together.</p>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-outline" id="wf-new-btn">New</button>
+            <button type="button" class="btn btn-red" id="wf-run-btn">Run workflow</button>
+          </div>
         </div>
-        <div class="filter-controls">
-          <button type="button" class="btn btn-subtle" id="pipe-new-btn">New recipe</button>
-          <button type="button" class="btn btn-primary" id="pipe-run-btn">Run on loaded files</button>
+        <div id="wf-result" class="result-bar hidden" style="margin:0 0 16px;border:1px solid var(--border);border-radius:8px"></div>
+        <div class="wf-layout">
+          <div id="wf-list" class="wf-list"></div>
+          <div id="wf-editor" class="wf-editor"></div>
         </div>
-      </div>
-      <div class="pipelines-layout">
-        <div class="pipe-sidebar" id="pipe-presets-list"></div>
-        <div class="pipe-builder" id="pipe-builder"></div>
       </div>
     </section>
   </main>
 
+  <footer class="footer">
+    <div class="footer-inner">
+      <span id="footer-status" class="muted">Self-hosted · Files auto-delete</span>
+      <button type="button" class="text-link muted" id="engines-link">System engines</button>
+    </div>
+  </footer>
+
   <!-- History Drawer -->
   <aside id="history-drawer" class="drawer" aria-hidden="true">
     <div class="drawer-head">
-      <div>
-        <h3>Output history</h3>
-        <p class="drawer-sub">Files auto-expire from your VPS after TTL.</p>
-      </div>
-      <button type="button" class="icon-btn" id="close-history-btn" aria-label="Close history">✕</button>
+      <strong>Recent files</strong>
+      <button type="button" class="icon-x" id="close-history" aria-label="Close">×</button>
     </div>
     <div class="drawer-body" id="history-list"></div>
   </aside>
-  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <div id="backdrop" class="backdrop hidden"></div>
 
-  <!-- Command Palette (Cmd+K) -->
-  <div id="cmd-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Command palette">
-    <div class="modal-card cmd-card">
-      <div class="cmd-input-row">
-        <span id="cmd-search-icon"></span>
-        <input type="text" id="cmd-input" placeholder="Type a tool or format (e.g. compress, redact, ocr, heic, docx)…" autocomplete="off" />
+  <!-- Search Modal (Cmd+K) -->
+  <div id="cmd-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="cmd-head">
+        <input type="text" id="cmd-input" placeholder="Jump to any tool (merge, compress, reorder, redact, ocr…)" autocomplete="off" />
         <kbd>ESC</kbd>
       </div>
-      <div class="cmd-results" id="cmd-results"></div>
+      <div id="cmd-list" class="cmd-list"></div>
     </div>
   </div>
 
-  <!-- Engines & Format Capabilities Modal -->
-  <div id="engines-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Server engines">
-    <div class="modal-card engines-card">
+  <!-- Engines Modal -->
+  <div id="engines-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-box modal-wide">
       <div class="modal-head">
         <div>
-          <h3>Self-hosted engines &amp; capabilities</h3>
-          <p class="drawer-sub" id="engines-summary-sub">Probing server binaries…</p>
+          <strong>System engines</strong>
+          <div class="muted" id="engines-sub" style="font-size:12px"></div>
         </div>
-        <button type="button" class="icon-btn" id="close-engines-btn" aria-label="Close">✕</button>
+        <button type="button" class="icon-x" id="close-engines" aria-label="Close">×</button>
       </div>
-      <div class="modal-body" id="engines-modal-body"></div>
+      <div class="modal-body" id="engines-body"></div>
     </div>
   </div>
 
-  <!-- Preview Output Modal -->
-  <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="File preview">
-    <div class="modal-card preview-card">
+  <!-- Preview Modal -->
+  <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-box modal-preview">
       <div class="modal-head">
-        <div id="preview-modal-title" class="preview-title">Preview</div>
-        <div class="preview-actions">
-          <a id="preview-download-link" class="btn btn-primary btn-sm" download>Download</a>
-          <button type="button" class="icon-btn" id="close-preview-btn" aria-label="Close">✕</button>
+        <strong id="preview-title" class="truncate">Preview</strong>
+        <div style="display:flex;gap:8px;align-items:center">
+          <a id="preview-dl" class="btn btn-red btn-sm" download>Download</a>
+          <button type="button" class="icon-x" id="close-preview" aria-label="Close">×</button>
         </div>
       </div>
-      <div class="modal-body preview-body" id="preview-modal-body"></div>
+      <div class="preview-body" id="preview-body"></div>
     </div>
   </div>
 
-  <!-- Toast Container -->
-  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
 
   <script type="module" src="/static/js/app.js"></script>
 </body>

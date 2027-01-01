@@ -342,7 +342,9 @@ def _convert_media(
     if options.get("end_time"):
         cmd.extend(["-to", str(options["end_time"])])
 
-    if t_ext == "gif":
+    if t_ext == "png":
+        cmd.extend(["-frames:v", "1", "-q:v", "2", str(dst)])
+    elif t_ext == "gif":
         fps = int(options.get("fps", 12))
         width = int(options.get("max_width") or 480)
         vf = f"fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
@@ -654,8 +656,32 @@ def convert_universal(
         out = _run_libreoffice(src, t_ext, work_dir)
         return out, f"{stem}.{t_ext}", {"engine": "libreoffice"}
 
-    # 9. Documents & Markup <-> Documents / Images
+    # 9. Documents, Markup & Subtitles <-> Documents / Images
     if src_cat in ("document", "text"):
+        if src_ext in ("srt", "vtt") and t_ext in ("srt", "vtt", "txt"):
+            dst = work_dir / f"{stem}.{t_ext}"
+            if t_ext in ("srt", "vtt") and shutil.which("ffmpeg"):
+                proc = subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(src), str(dst)],
+                    capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+                )
+                if proc.returncode == 0 and dst.exists():
+                    return dst, dst.name, {"engine": "ffmpeg"}
+            raw = src.read_text(encoding="utf-8", errors="replace")
+            import re as _re
+            if t_ext == "vtt":
+                body = _re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", raw)
+                if not body.lstrip().startswith("WEBVTT"):
+                    body = "WEBVTT\n\n" + body
+                dst.write_text(body, encoding="utf-8")
+            elif t_ext == "srt":
+                lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("WEBVTT")]
+                body = _re.sub(r"(\d{2}:\d{2}:\d{2})\.(\d{3})", r"\1,\2", "\n".join(lines))
+                dst.write_text(body, encoding="utf-8")
+            else:
+                cleaned = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().isdigit() and "-->" not in ln and not ln.strip().startswith("WEBVTT")]
+                dst.write_text("\n".join(cleaned) + "\n", encoding="utf-8")
+            return dst, dst.name, {"engine": "subtitle"}
         if t_ext in ("png", "jpg", "jpeg"):
             tmp_pdf = work_dir / f"{stem}.pdf"
             convert_file_to_pdf(src, tmp_pdf, work_dir)
